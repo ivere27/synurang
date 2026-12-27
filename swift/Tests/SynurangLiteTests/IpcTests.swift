@@ -946,9 +946,11 @@ final class IpcTests: XCTestCase {
             try await Task.sleep(nanoseconds: 50_000_000)
             try await srvCall.send(encodeValue(1))
             try await srvCall.halfClose()
-            let resp = try XCTUnwrap(try await srvCall.receive())
+            let maybeResp = try await srvCall.receive()
+            let resp = try XCTUnwrap(maybeResp)
             XCTAssertEqual(try decodeValue(resp), 9)
-            XCTAssertNil(try await srvCall.receive())
+            let srvEof = try await srvCall.receive()
+            XCTAssertNil(srvEof)
             await srvCall.close()
 
             await client.close()
@@ -1040,8 +1042,10 @@ final class IpcTests: XCTestCase {
             } catch let err as ModuleRpcError {
                 XCTAssertEqual(err.code, 8)
             }
-            XCTAssertEqual(try decodeValue(try await c1.value), 120)
-            XCTAssertEqual(try decodeValue(try await c2.value), 120)
+            let v1 = try await c1.value
+            let v2 = try await c2.value
+            XCTAssertEqual(try decodeValue(v1), 120)
+            XCTAssertEqual(try decodeValue(v2), 120)
 
             await client.close()
             await server.stop()
