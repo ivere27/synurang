@@ -4,11 +4,36 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./dist/synurang_runtime.js",
-    "./wasm": "./dist/synurang_wasm.js",
-    "./worker": "./dist/synurang_worker.js",
-    "./go": "./dist/synurang_go.js",
-    "./node": "./dist/synurang_node.js"
+    ".": {
+      "types": "./dist/synurang_runtime.d.ts",
+      "import": "./dist/synurang_runtime.js",
+      "default": "./dist/synurang_runtime.js"
+    },
+    "./wasm": {
+      "types": "./dist/synurang_wasm.d.ts",
+      "import": "./dist/synurang_wasm.js",
+      "default": "./dist/synurang_wasm.js"
+    },
+    "./worker": {
+      "types": "./dist/synurang_worker.d.ts",
+      "import": "./dist/synurang_worker.js",
+      "default": "./dist/synurang_worker.js"
+    },
+    "./go": {
+      "types": "./dist/synurang_go.d.ts",
+      "import": "./dist/synurang_go.js",
+      "default": "./dist/synurang_go.js"
+    },
+    "./node": {
+      "types": "./dist/synurang_node.d.ts",
+      "import": "./dist/synurang_node.js",
+      "default": "./dist/synurang_node.js"
+    },
+    "./ipc": {
+      "types": "./dist/synurang_ipc.d.ts",
+      "import": "./dist/synurang_ipc.js",
+      "default": "./dist/synurang_ipc.js"
+    }
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

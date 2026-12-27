@@ -11,7 +11,7 @@ import java.util.concurrent.TimeUnit;
  * again when applying backpressure. At most 16 pending sends and one receive
  * are accepted; responses remain in the module until receive is requested.
  */
-public final class ModuleCall implements AutoCloseable {
+public final class ModuleCall implements CallHandle {
     final ModuleHost host;
     long handle;
     private final boolean timed;

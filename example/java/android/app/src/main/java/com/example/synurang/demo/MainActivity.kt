@@ -9,10 +9,11 @@ import androidx.appcompat.app.AppCompatActivity
 import example.v1.Example.HelloRequest
 import example.v1.Example.HelloResponse
 import example.v1.GoGreeterServiceGrpc
+import io.github.ivere27.synurang.IpcClient
+import io.github.ivere27.synurang.IpcProcess
+import io.github.ivere27.synurang.ModuleChannel
 import io.github.ivere27.synurang.PluginHost
-import io.github.ivere27.synurang.ProcessHost
 import io.github.ivere27.synurang.SynurangChannel
-import io.grpc.ManagedChannel
 import io.grpc.stub.StreamObserver
 import java.io.File
 import java.util.concurrent.CountDownLatch
@@ -32,8 +33,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var output: TextView
     private var plugin: PluginHost? = null
     private var channel: SynurangChannel? = null
-    private var processHost: ProcessHost? = null
-    private var processChannel: ManagedChannel? = null
+    private var processHost: IpcProcess? = null
+    private var processChannel: ModuleChannel? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,10 +69,10 @@ class MainActivity : AppCompatActivity() {
             try {
                 val processPath = "$libDir/libprocess_go.so"
                 if (File(processPath).exists()) {
-                    val proc = ProcessHost.start(processPath)
+                    val proc = IpcClient.spawn(listOf(processPath))
                     processHost = proc
-                    processChannel = proc.channel() as ManagedChannel
-                    log("Go process started (pid=${proc.pid}, socketpair IPC ready)")
+                    processChannel = ModuleChannel(proc.client)
+                    log("Go process started (SIPC v1 IPC ready)")
                 } else {
                     log("Process binary not found: $processPath")
                     log("Build with: make build_process_go_android")

@@ -35,6 +35,7 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_1_8
         targetCompatibility = JavaVersion.VERSION_1_8
+        isCoreLibraryDesugaringEnabled = true
     }
 
     kotlinOptions {
@@ -91,6 +92,8 @@ protobuf {
 }
 
 dependencies {
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
+
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("androidx.appcompat:appcompat:1.6.1")
     implementation("com.google.android.material:material:1.11.0")
@@ -101,7 +104,6 @@ dependencies {
     // gRPC
     implementation("io.grpc:grpc-protobuf-lite:1.60.0")
     implementation("io.grpc:grpc-stub:1.60.0")
-    implementation("io.grpc:grpc-okhttp:1.60.0")  // needed for ProcessHost socketpair mode
     compileOnly("javax.annotation:javax.annotation-api:1.3.2")
 
     // Synurang Java host library (local project)

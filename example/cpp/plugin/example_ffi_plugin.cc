@@ -44,18 +44,21 @@ struct StreamContext {
     std::queue<std::string> send_queue;  // host -> plugin
     std::queue<StreamResult> recv_queue;  // plugin -> host
     std::atomic<bool> closed{false};
+    std::atomic<bool> cancelled{false};
     std::atomic<bool> send_closed{false};
     std::thread handler_thread;
+    std::mutex cancel_mutex;
+    std::vector<std::function<void()>> cancel_callbacks;
 };
 
 static std::mutex g_stream_mutex;
-static std::unordered_map<uint64_t, std::unique_ptr<StreamContext>> g_streams;
+static std::unordered_map<uint64_t, std::shared_ptr<StreamContext>> g_streams;
 static std::atomic<uint64_t> g_next_handle{1};
 
-static StreamContext* get_stream(uint64_t handle) {
+static std::shared_ptr<StreamContext> get_stream(uint64_t handle) {
     std::lock_guard<std::mutex> lock(g_stream_mutex);
     auto it = g_streams.find(handle);
-    return it != g_streams.end() ? it->second.get() : nullptr;
+    return it != g_streams.end() ? it->second : nullptr;
 }
 
 static void append_varint(std::string* out, uint64_t value) {
@@ -70,14 +73,14 @@ static std::string encode_ffi_error_payload(const std::string& message, int32_t 
     std::string payload;
     if (code != 0) {
         append_varint(&payload, 8);
-        append_varint(&payload, static_cast<uint32_t>(code));
+        append_varint(&payload, static_cast<uint64_t>(static_cast<int64_t>(code)));
     }
     append_varint(&payload, 18);
     append_varint(&payload, static_cast<uint64_t>(message.size()));
     payload.append(message);
     if (grpc_code != 0) {
         append_varint(&payload, 24);
-        append_varint(&payload, static_cast<uint32_t>(grpc_code));
+        append_varint(&payload, static_cast<uint64_t>(static_cast<int64_t>(grpc_code)));
     }
     return payload;
 }
@@ -91,13 +94,21 @@ static char* alloc_payload(const std::string& payload) {
         return nullptr;
     }
     char* result = static_cast<char*>(malloc(payload.size()));
+    if (!result) {
+        return nullptr;
+    }
     memcpy(result, payload.data(), payload.size());
     return result;
 }
 
 static char* make_unary_response(const std::string& payload, int* resp_len, bool is_error) {
+    char* out = alloc_payload(payload);
+    if (!payload.empty() && !out) {
+        *resp_len = 0;
+        return nullptr;
+    }
     *resp_len = is_error ? -static_cast<int>(payload.size()) : static_cast<int>(payload.size());
-    return alloc_payload(payload);
+    return out;
 }
 
 static char* make_success_response(const std::string& payload, int* resp_len) {
@@ -118,13 +129,58 @@ static void push_stream_result(StreamContext* ctx, int status, std::string paylo
     ctx->recv_cv.notify_one();
 }
 
-static void close_stream_context(StreamContext* ctx) {
+static void register_cancel_callback(StreamContext* ctx, std::function<void()> callback) {
+    if (!callback) return;
+
+    bool fire_now = false;
     {
-        std::lock_guard<std::mutex> lock(ctx->mutex);
-        ctx->closed = true;
+        std::lock_guard<std::mutex> lock(ctx->cancel_mutex);
+        if (ctx->cancelled.load()) {
+            fire_now = true;
+        } else if (!ctx->closed.load()) {
+            ctx->cancel_callbacks.push_back(std::move(callback));
+            return;
+        } else {
+            return;
+        }
     }
+
+    if (fire_now) {
+        try {
+            callback();
+        } catch (...) {}
+    }
+}
+
+static void close_stream_context(StreamContext* ctx, bool cancelled) {
+    std::vector<std::function<void()>> callbacks;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> callback_lock(ctx->cancel_mutex);
+        {
+            std::lock_guard<std::mutex> lock(ctx->mutex);
+            if (!ctx->closed.exchange(true)) {
+                changed = true;
+                if (cancelled) {
+                    ctx->cancelled = true;
+                    callbacks.swap(ctx->cancel_callbacks);
+                } else {
+                    ctx->cancel_callbacks.clear();
+                }
+            }
+        }
+    }
+    if (!changed) return;
+
     ctx->send_cv.notify_all();
     ctx->recv_cv.notify_all();
+    for (auto& callback : callbacks) {
+        if (callback) {
+            try {
+                callback();
+            } catch (...) {}
+        }
+    }
 }
 
 static void push_stream_error(StreamContext* ctx, const std::string& message) {
@@ -170,6 +226,10 @@ public:
     
     bool IsCancelled() const override {
         return ctx_->closed;
+    }
+
+    void OnCancel(std::function<void()> callback) override {
+        register_cancel_callback(ctx_, std::move(callback));
     }
 
 private:
@@ -234,6 +294,8 @@ char* Synurang_Invoke_GoGreeterService(const char* method, const char* data, int
         return make_error_response(e, resp_len);
     } catch (const std::exception& e) {
         return make_error_response(e.what(), resp_len);
+    } catch (...) {
+        return make_error_response("unknown C++ exception", resp_len);
     }
 
     if (success) return make_success_response(output, resp_len);
@@ -250,7 +312,7 @@ uint64_t Synurang_Stream_GoGreeterService_Open(const char* method) {
     std::string method_str(method);
     using namespace example::v1;
     
-    auto ctx = std::make_unique<StreamContext>();
+    auto ctx = std::make_shared<StreamContext>();
     uint64_t handle = g_next_handle++;
     StreamContext* ctx_ptr = ctx.get();
     
@@ -276,27 +338,27 @@ uint64_t Synurang_Stream_GoGreeterService_Open(const char* method) {
             } else {
                 push_stream_error(ctx_ptr, "failed to parse stream request");
             }
-            close_stream_context(ctx_ptr);
+            close_stream_context(ctx_ptr, false);
             return;
         }
         if (method_str == "/example.v1.GoGreeterService/BarClientStream") {
             StreamWrapper<::example::v1::HelloRequest, ::example::v1::HelloResponse> wrapper(ctx_ptr);
             auto resp = plugin->BarClientStream(&wrapper);
             wrapper.Send(resp);
-            close_stream_context(ctx_ptr);
+            close_stream_context(ctx_ptr, false);
             return;
         }
         if (method_str == "/example.v1.GoGreeterService/BarBidiStream") {
             StreamWrapper<::example::v1::HelloRequest, ::example::v1::HelloResponse> wrapper(ctx_ptr);
             plugin->BarBidiStream(&wrapper);
-            close_stream_context(ctx_ptr);
+            close_stream_context(ctx_ptr, false);
             return;
         }
         if (method_str == "/example.v1.GoGreeterService/UploadFile") {
             StreamWrapper<::example::v1::FileChunk, ::example::v1::FileStatus> wrapper(ctx_ptr);
             auto resp = plugin->UploadFile(&wrapper);
             wrapper.Send(resp);
-            close_stream_context(ctx_ptr);
+            close_stream_context(ctx_ptr, false);
             return;
         }
         if (method_str == "/example.v1.GoGreeterService/DownloadFile") {
@@ -318,23 +380,26 @@ uint64_t Synurang_Stream_GoGreeterService_Open(const char* method) {
             } else {
                 push_stream_error(ctx_ptr, "failed to parse stream request");
             }
-            close_stream_context(ctx_ptr);
+            close_stream_context(ctx_ptr, false);
             return;
         }
         if (method_str == "/example.v1.GoGreeterService/BidiFile") {
             StreamWrapper<::example::v1::FileChunk, ::example::v1::FileChunk> wrapper(ctx_ptr);
             plugin->BidiFile(&wrapper);
-            close_stream_context(ctx_ptr);
+            close_stream_context(ctx_ptr, false);
             return;
         }
             push_stream_error(ctx_ptr, "unknown method: " + method_str);
-            close_stream_context(ctx_ptr);
+            close_stream_context(ctx_ptr, false);
         } catch (const FfiError& e) {
             push_stream_error(ctx_ptr, e);
-            close_stream_context(ctx_ptr);
+            close_stream_context(ctx_ptr, false);
         } catch (const std::exception& e) {
             push_stream_error(ctx_ptr, e.what());
-            close_stream_context(ctx_ptr);
+            close_stream_context(ctx_ptr, false);
+        } catch (...) {
+            push_stream_error(ctx_ptr, "unknown C++ exception");
+            close_stream_context(ctx_ptr, false);
         }
     });
 
@@ -354,11 +419,17 @@ uint64_t Synurang_Stream_GoGreeterService_Open(const char* method) {
 __attribute__((visibility("default")))
 int Synurang_Stream_Send(uint64_t handle, const char* data, int data_len) {
     using namespace example::v1;
-    auto* ctx = get_stream(handle);
-    if (!ctx || ctx->closed) return -1;
+    if (data_len < 0 || (data == nullptr && data_len > 0)) return -1;
+    auto ctx = get_stream(handle);
+    if (!ctx) return -1;
     
     std::lock_guard<std::mutex> lock(ctx->mutex);
-    ctx->send_queue.emplace(data, data_len);
+    if (ctx->closed) return -1;
+    if (data_len > 0) {
+        ctx->send_queue.emplace(data, static_cast<size_t>(data_len));
+    } else {
+        ctx->send_queue.emplace();
+    }
     ctx->send_cv.notify_one();
     return 0;
 }
@@ -366,16 +437,17 @@ int Synurang_Stream_Send(uint64_t handle, const char* data, int data_len) {
 __attribute__((visibility("default")))
 char* Synurang_Stream_Recv(uint64_t handle, int* resp_len, int* status) {
     using namespace example::v1;
-    auto* ctx = get_stream(handle);
+    auto ctx = get_stream(handle);
     if (!ctx) {
         std::string error = encode_ffi_error_payload("stream not found");
         *status = -1;
-        *resp_len = static_cast<int>(error.size());
-        return alloc_payload(error);
+        char* out = alloc_payload(error);
+        *resp_len = out ? static_cast<int>(error.size()) : 0;
+        return out;
     }
     
     std::unique_lock<std::mutex> lock(ctx->mutex);
-    ctx->recv_cv.wait(lock, [ctx] { 
+    ctx->recv_cv.wait(lock, [&ctx] { 
         return !ctx->recv_queue.empty() || ctx->closed; 
     });
     
@@ -387,16 +459,23 @@ char* Synurang_Stream_Recv(uint64_t handle, int* resp_len, int* status) {
     
     StreamResult result = std::move(ctx->recv_queue.front());
     ctx->recv_queue.pop();
+    lock.unlock();
 
+    char* out = alloc_payload(result.payload);
+    if (!result.payload.empty() && !out) {
+        *resp_len = 0;
+        *status = -1;
+        return nullptr;
+    }
     *resp_len = static_cast<int>(result.payload.size());
     *status = result.status;
-    return alloc_payload(result.payload);
+    return out;
 }
 
 __attribute__((visibility("default")))
 void Synurang_Stream_CloseSend(uint64_t handle) {
     using namespace example::v1;
-    auto* ctx = get_stream(handle);
+    auto ctx = get_stream(handle);
     if (!ctx) return;
 
     {
@@ -409,7 +488,7 @@ void Synurang_Stream_CloseSend(uint64_t handle) {
 __attribute__((visibility("default")))
 void Synurang_Stream_Close(uint64_t handle) {
     using namespace example::v1;
-    std::unique_ptr<StreamContext> ctx;
+    std::shared_ptr<StreamContext> ctx;
     {
         std::lock_guard<std::mutex> lock(g_stream_mutex);
         auto it = g_streams.find(handle);
@@ -418,12 +497,7 @@ void Synurang_Stream_Close(uint64_t handle) {
         g_streams.erase(it);
     }
 
-    {
-        std::lock_guard<std::mutex> lock(ctx->mutex);
-        ctx->closed = true;
-    }
-    ctx->send_cv.notify_all();
-    ctx->recv_cv.notify_all();
+    close_stream_context(ctx.get(), true);
 
     if (ctx->handler_thread.joinable()) {
         ctx->handler_thread.join();

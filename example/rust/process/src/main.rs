@@ -1,188 +1,128 @@
-use tonic::{transport::Server, Request, Response, Status, Streaming};
-use synurang_service::example::v1::go_greeter_service_server::{GoGreeterService, GoGreeterServiceServer};
-use synurang_service::example::v1::{HelloRequest, HelloResponse, DownloadFileRequest, FileChunk, FileStatus, TriggerRequest, GoroutinesRequest, GoroutinesResponse};
-use synurang_service::GreeterLogic;
-use std::os::unix::io::FromRawFd;
-use std::pin::Pin;
-use tokio::sync::mpsc;
-use tokio_stream::StreamExt;
+// Zero-gRPC SIPC v1 process child server over synurang_call + synurang_host::ipc.
 
-pub struct MyGreeter {
-    logic: GreeterLogic,
-}
+use prost::Message;
+use std::sync::Arc;
+use synurang_call::{Instance, RpcError};
+use synurang_host::ipc::{IpcServer, IpcServerOptions};
 
-impl Default for MyGreeter {
-    fn default() -> Self {
-        Self {
-            logic: GreeterLogic::new("rust-process"),
-        }
+pub mod core {
+    pub mod v1 {
+        include!(concat!(env!("OUT_DIR"), "/core.v1.rs"));
     }
 }
 
-#[tonic::async_trait]
-impl GoGreeterService for MyGreeter {
-    type BarServerStreamStream = Pin<Box<dyn tokio_stream::Stream<Item = Result<HelloResponse, Status>> + Send>>;
-    type BarBidiStreamStream = Pin<Box<dyn tokio_stream::Stream<Item = Result<HelloResponse, Status>> + Send>>;
-    type DownloadFileStream = Pin<Box<dyn tokio_stream::Stream<Item = Result<FileChunk, Status>> + Send>>;
-    type BidiFileStream = Pin<Box<dyn tokio_stream::Stream<Item = Result<FileChunk, Status>> + Send>>;
-
-    async fn bar(&self, request: Request<HelloRequest>) -> Result<Response<HelloResponse>, Status> {
-        let req = request.into_inner();
-        let (msg, from) = self.logic.bar(&req.name);
-        Ok(Response::new(HelloResponse {
-            message: msg,
-            from,
-            timestamp: None,
-        }))
+pub mod example {
+    pub mod v1 {
+        include!(concat!(env!("OUT_DIR"), "/example.v1.rs"));
     }
+}
 
-    async fn bar_server_stream(
-        &self,
-        request: Request<HelloRequest>,
-    ) -> Result<Response<Self::BarServerStreamStream>, Status> {
-        let req = request.into_inner();
-        let (tx, rx) = mpsc::channel(4);
-        let name = req.name.clone();
-        let source = self.logic.source.clone();
+use example::v1::{HelloRequest, HelloResponse};
 
-        // Spawn a blocking task for the synchronous streaming logic
-        tokio::task::spawn_blocking(move || {
-            let logic = GreeterLogic::new(&source);
-            logic.bar_server_stream(&name, |msg, from| {
-                let resp = HelloResponse {
-                    message: msg,
-                    from,
-                    timestamp: None,
-                };
-                // blocking_send is OK inside spawn_blocking
-                tx.blocking_send(Ok(resp)).is_ok()
-            });
-        });
+const SOURCE: &str = "rust-process";
 
-        Ok(Response::new(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))))
-    }
-
-    async fn bar_client_stream(
-        &self,
-        request: Request<Streaming<HelloRequest>>,
-    ) -> Result<Response<HelloResponse>, Status> {
-        let mut stream = request.into_inner();
-        let mut requests = Vec::new();
-
-        while let Some(req) = stream.next().await {
-            match req {
-                Ok(r) => requests.push(r.name),
-                Err(e) => return Err(e),
-            }
-        }
-
-        let (msg, from) = self.logic.bar_client_stream(requests.into_iter());
-        Ok(Response::new(HelloResponse {
-            message: msg,
-            from,
-            timestamp: None,
-        }))
-    }
-
-    async fn bar_bidi_stream(
-        &self,
-        request: Request<Streaming<HelloRequest>>,
-    ) -> Result<Response<Self::BarBidiStreamStream>, Status> {
-        let mut stream = request.into_inner();
-        let (tx, rx) = mpsc::channel(4);
-
-        let source = self.logic.source.clone();
-        tokio::spawn(async move {
-            let logic = GreeterLogic::new(&source);
-            while let Some(req_result) = stream.next().await {
-                 match req_result {
-                     Ok(req) => {
-                         // Call logic and send response immediately (no callback)
-                         let (msg, from) = logic.bar_bidi_single(&req.name);
-                         let resp = HelloResponse {
-                             message: msg,
-                             from,
-                             timestamp: None,
-                         };
-                         if tx.send(Ok(resp)).await.is_err() {
-                             break; // Receiver dropped
-                         }
-                     },
-                     Err(_) => break, // Stream error
-                 }
-            }
-        });
-
-        Ok(Response::new(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))))
-    }
-
-    // Unimplemented methods
-    async fn upload_file(&self, _req: Request<Streaming<FileChunk>>) -> Result<Response<FileStatus>, Status> {
-        Err(Status::unimplemented("Not implemented"))
-    }
-    async fn download_file(&self, _req: Request<DownloadFileRequest>) -> Result<Response<Self::DownloadFileStream>, Status> {
-        Err(Status::unimplemented("Not implemented"))
-    }
-    async fn bidi_file(&self, _req: Request<Streaming<FileChunk>>) -> Result<Response<Self::BidiFileStream>, Status> {
-        Err(Status::unimplemented("Not implemented"))
-    }
-    async fn trigger(&self, _req: Request<TriggerRequest>) -> Result<Response<HelloResponse>, Status> {
-        Err(Status::unimplemented("Not implemented"))
-    }
-    async fn get_goroutines(&self, _req: Request<GoroutinesRequest>) -> Result<Response<GoroutinesResponse>, Status> {
-         Err(Status::unimplemented("Not implemented"))
-    }
+fn decode_req(bytes: Vec<u8>) -> Result<HelloRequest, RpcError> {
+    HelloRequest::decode(bytes.as_slice())
+        .map_err(|e| RpcError::new(3, format!("invalid HelloRequest: {e}")))
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    eprintln!("Rust process child starting...");
-    let fd_str = std::env::var("SYNURANG_IPC").map_err(|_| "SYNURANG_IPC arg required")?;
-    eprintln!("Rust process child using FD: {}", fd_str);
-    let fd: i32 = fd_str.parse()?;
-    
-    // Create stream from inherited FD (it's a socketpair endpoint, not a listener)
-    // SAFETY: We assume the FD provided by SYNURANG_IPC is valid and owned by us
-    let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
-    stream.set_nonblocking(true)?;
-    let tokio_stream = tokio::net::UnixStream::from_std(stream)?;
-    
-    // Custom stream that yields the connection once, then hangs (Pending)
-    // This prevents serve_with_incoming from exiting, which would kill the active connection
-    struct SingleConnectionStream {
-        stream: Option<tokio::net::UnixStream>,
-    }
+    let mut inst = Instance::new(16, 16);
 
-    impl tokio_stream::Stream for SingleConnectionStream {
-        type Item = Result<tokio::net::UnixStream, std::io::Error>;
+    inst.register(
+        "/example.v1.GoGreeterService/Bar",
+        false,
+        false,
+        |_ctx, mut rx, tx| {
+            Box::pin(async move {
+                let bytes = rx
+                    .recv_bytes()
+                    .await?
+                    .ok_or_else(|| RpcError::new(3, "missing unary request"))?;
+                let req = decode_req(bytes)?;
+                eprintln!("[{SOURCE}] Bar: {}", req.name);
+                let resp = HelloResponse {
+                    message: format!("Hello {}!", req.name),
+                    from: SOURCE.to_string(),
+                    timestamp: None,
+                };
+                tx.send_bytes(resp.encode_to_vec()).await
+            })
+        },
+    )?;
 
-        fn poll_next(
-            mut self: Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Option<Self::Item>> {
-            if let Some(stream) = self.stream.take() {
-                eprintln!("Rust child: Yielding connection to Tonic");
-                std::task::Poll::Ready(Some(Ok(stream)))
-            } else {
-                // Keep the server alive by never returning None
-                std::task::Poll::Pending
-            }
-        }
-    }
+    inst.register(
+        "/example.v1.GoGreeterService/BarServerStream",
+        false,
+        true,
+        |_ctx, mut rx, tx| {
+            Box::pin(async move {
+                let bytes = rx
+                    .recv_bytes()
+                    .await?
+                    .ok_or_else(|| RpcError::new(3, "missing server-stream request"))?;
+                let req = decode_req(bytes)?;
+                eprintln!("[{SOURCE}] BarServerStream: {}", req.name);
+                for i in 0..3 {
+                    let resp = HelloResponse {
+                        message: format!("Hello {} #{}", req.name, i + 1),
+                        from: SOURCE.to_string(),
+                        timestamp: None,
+                    };
+                    tx.send_bytes(resp.encode_to_vec()).await?;
+                }
+                Ok(())
+            })
+        },
+    )?;
 
-    let incoming = SingleConnectionStream { stream: Some(tokio_stream) };
+    inst.register(
+        "/example.v1.GoGreeterService/BarClientStream",
+        true,
+        false,
+        |_ctx, mut rx, tx| {
+            Box::pin(async move {
+                eprintln!("[{SOURCE}] BarClientStream started");
+                let mut count = 0usize;
+                while let Some(bytes) = rx.recv_bytes().await? {
+                    let req = decode_req(bytes)?;
+                    eprintln!("[{SOURCE}] BarClientStream received: {}", req.name);
+                    count += 1;
+                }
+                let resp = HelloResponse {
+                    message: format!("Received {count} messages"),
+                    from: SOURCE.to_string(),
+                    timestamp: None,
+                };
+                tx.send_bytes(resp.encode_to_vec()).await
+            })
+        },
+    )?;
 
-    eprintln!("Rust process child serving on FD {}", fd);
+    inst.register(
+        "/example.v1.GoGreeterService/BarBidiStream",
+        true,
+        true,
+        |_ctx, mut rx, tx| {
+            Box::pin(async move {
+                while let Some(bytes) = rx.recv_bytes().await? {
+                    let req = decode_req(bytes)?;
+                    eprintln!("[{SOURCE}] BarBidiStream received: {}", req.name);
+                    let resp = HelloResponse {
+                        message: format!("Echo: {}", req.name),
+                        from: SOURCE.to_string(),
+                        timestamp: None,
+                    };
+                    tx.send_bytes(resp.encode_to_vec()).await?;
+                }
+                Ok(())
+            })
+        },
+    )?;
 
-    let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
-    // Mark our service as serving
-    health_reporter.set_serving::<GoGreeterServiceServer<MyGreeter>>().await;
-
-    Server::builder()
-        .add_service(health_service)
-        .add_service(GoGreeterServiceServer::new(MyGreeter::default()))
-        .serve_with_incoming(incoming)
-        .await?;
-
+    eprintln!("Rust process child: serving SIPC v1 over SYNURANG_IPC...");
+    let router = Arc::new(inst.into_router());
+    IpcServer::serve_child(router, IpcServerOptions::default()).await?;
     Ok(())
 }

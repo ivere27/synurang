@@ -1,3 +1,5 @@
+//go:build cgo
+
 // Package call hosts versioned Synurang modules. Calls use protobuf bytes and
 // context cancellation; the package does not depend on gRPC.
 package call
@@ -31,18 +33,6 @@ import (
 
 	"github.com/ivere27/synurang/pkg/ffierror"
 )
-
-type Method struct {
-	Path                          string
-	RequestStream, ResponseStream bool
-}
-type Error struct {
-	Code    int
-	Message string
-	Details []byte
-}
-
-func (e *Error) Error() string { return e.Message }
 
 type Module struct {
 	mu           sync.Mutex
@@ -416,16 +406,24 @@ func (c *Call) Close() error {
 	return nil
 }
 
+// OpenStream satisfies Transport so *Module and *ipc.Client are interchangeable.
+func (m *Module) OpenStream(ctx context.Context, method Method) (Stream, error) {
+	return m.Open(ctx, method)
+}
+
+var _ Transport = (*Module)(nil)
+var _ Stream = (*Call)(nil)
+
 func (m *Module) Unary(ctx context.Context, method string, request []byte) ([]byte, error) {
 	call, err := m.Open(ctx, Method{Path: method})
 	if err != nil {
 		return nil, err
 	}
 	defer call.Close()
-	if err = call.Send(request); err != nil {
+	if err = call.Send(request); err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
-	if err = call.HalfClose(); err != nil {
+	if err = call.HalfClose(); err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
 	response, err := call.Recv()

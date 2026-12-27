@@ -90,3 +90,23 @@ Run `bash test/test_dart_call_runtime.sh CALL_TEST_OUTPUT` after
 runner executes generated clients against native modules and real Chromium
 WASM/worker hosts, JavaScript clients against exported Dart handlers, and
 backpressure/cancellation/cardinality tests.
+
+## Lightweight Stream & IPC (`SIPC` v1)
+
+`IpcClient` implements `ModuleHost` (`Transport`) for `unix://`, `tcp://`, and
+1:1 `spawn()` (with `ipc_stub.dart` keeping `dart compile js` and `dart compile wasm`
+supported). On Windows, pure Dart uses loopback `tcp://` for `spawn()` and rejects
+`pipe://` with code `12`:
+
+```dart
+final proc = await IpcClient.spawn('./child-process');
+// Or: final host = await IpcClient.connect('unix:///tmp/calls.sock');
+final client = ServiceClient(proc.client);
+try {
+  final reply = await client.unary(request);
+} finally {
+  await proc.close();
+}
+```
+
+See [IPC-RUNTIME.md](../../../IPC-RUNTIME.md) for the wire spec and migration guide.

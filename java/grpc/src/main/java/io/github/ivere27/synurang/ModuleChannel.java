@@ -5,13 +5,14 @@ import io.grpc.Channel;
 import io.grpc.ClientCall;
 import io.grpc.MethodDescriptor;
 
-/** gRPC stubs over the module call ABI. The full method path selects the service. */
+/** gRPC stubs over a Synurang {@link CallTransport} (FFI module or SIPC IPC). */
 public final class ModuleChannel extends Channel {
-    private final ModuleHost host;
-    public ModuleChannel(ModuleHost host) { this.host = host; }
+    private final CallTransport transport;
+    public ModuleChannel(CallTransport transport) { this.transport = transport; }
+    public ModuleChannel(ModuleHost host) { this((CallTransport) host); }
     @Override public <Request, Response> ClientCall<Request, Response> newCall(
             MethodDescriptor<Request, Response> method, CallOptions options) {
-        return new ModuleClientCall<>(host, method, options);
+        return new ModuleClientCall<>(transport, method, options);
     }
     @Override public String authority() { return "synurang"; }
 }

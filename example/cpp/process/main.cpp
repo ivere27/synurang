@@ -1,95 +1,98 @@
-// C++ Process Child - uses shared service with gRPC transport
-#include <cstdlib>
+// C++ Process Child - zero-gRPC SIPC v1 server over include/synurang/ipc_host.hpp
+#include <csignal>
 #include <iostream>
-#include <memory>
 #include <string>
-#include <thread>
 
-#include <grpcpp/grpcpp.h>
-#include <grpcpp/server_builder.h>
-#include <grpcpp/server_posix.h>
-#include <signal.h>
-#include <fcntl.h>
-#include <unistd.h>
-
-#include "example.grpc.pb.h"
+#include "synurang/ipc_host.hpp"
+#include "example.pb.h"
 #include "../service/greeter_service.h"
 
-using grpc::Server;
-using grpc::ServerBuilder;
-using grpc::ServerContext;
-using grpc::ServerReader;
-using grpc::ServerReaderWriter;
-using grpc::ServerWriter;
-using grpc::Status;
-using example::v1::GoGreeterService;
 using example::v1::HelloRequest;
 using example::v1::HelloResponse;
+using synurang::IpcServer;
+using synurang::IpcServerCall;
+using synurang::ModuleBytes;
+using synurang::ModuleError;
 
-// Adapter: wraps shared logic with gRPC interface
-class GreeterServiceImpl final : public GoGreeterService::Service {
-    GreeterServiceLogic<HelloRequest, HelloResponse, void> logic{"cpp-process"};
+namespace {
 
-public:
-    Status Bar(ServerContext* ctx, const HelloRequest* req, HelloResponse* resp) override {
-        *resp = logic.Bar(*req);
-        return Status::OK;
+template <typename T>
+T parse_proto(const ModuleBytes& bytes) {
+    T msg;
+    if (!msg.ParseFromArray(bytes.data(), static_cast<int>(bytes.size()))) {
+        throw ModuleError(3, "Failed to parse protobuf message");
+    }
+    return msg;
+}
+
+template <typename T>
+ModuleBytes serialize_proto(const T& msg) {
+    const std::string out = msg.SerializeAsString();
+    return ModuleBytes(out.begin(), out.end());
+}
+
+struct IpcStreamAdapter {
+    IpcServerCall& call;
+
+    bool Read(HelloRequest* req) {
+        auto item = call.recv();
+        if (!item) return false;
+        *req = parse_proto<HelloRequest>(*item);
+        return true;
     }
 
-    Status BarServerStream(ServerContext* ctx, const HelloRequest* req,
-                           ServerWriter<HelloResponse>* writer) override {
-        logic.BarServerStream(*req, writer);
-        return Status::OK;
-    }
-
-    Status BarClientStream(ServerContext* ctx, ServerReader<HelloRequest>* reader,
-                           HelloResponse* resp) override {
-        *resp = logic.BarClientStream(reader);
-        return Status::OK;
-    }
-
-    Status BarBidiStream(ServerContext* ctx,
-                         ServerReaderWriter<HelloResponse, HelloRequest>* stream) override {
-        logic.BarBidiStream(stream);
-        return Status::OK;
+    bool Write(const HelloResponse& resp) {
+        if (call.is_cancelled()) return false;
+        call.send(serialize_proto(resp));
+        return true;
     }
 };
 
-int main(int argc, char** argv) {
+}  // namespace
+
+int main() {
 #ifndef _WIN32
-    signal(SIGPIPE, SIG_IGN);
+    std::signal(SIGPIPE, SIG_IGN);
 #endif
 
-    const char* fd_str = std::getenv("SYNURANG_IPC");
-    if (!fd_str) {
-        std::cerr << "SYNURANG_IPC environment variable not set" << std::endl;
+    GreeterServiceLogic<HelloRequest, HelloResponse, void> logic{"cpp-process"};
+    IpcServer server;
+
+    server.register_method(
+        "/example.v1.GoGreeterService/Bar", false, false,
+        [&logic](IpcServerCall& call) {
+            const auto req = parse_proto<HelloRequest>(call.recv_one());
+            call.send(serialize_proto(logic.Bar(req)));
+        });
+
+    server.register_method(
+        "/example.v1.GoGreeterService/BarServerStream", false, true,
+        [&logic](IpcServerCall& call) {
+            const auto req = parse_proto<HelloRequest>(call.recv_one());
+            IpcStreamAdapter adapter{call};
+            logic.BarServerStream(req, &adapter);
+        });
+
+    server.register_method(
+        "/example.v1.GoGreeterService/BarClientStream", true, false,
+        [&logic](IpcServerCall& call) {
+            IpcStreamAdapter adapter{call};
+            call.send(serialize_proto(logic.BarClientStream(&adapter)));
+        });
+
+    server.register_method(
+        "/example.v1.GoGreeterService/BarBidiStream", true, true,
+        [&logic](IpcServerCall& call) {
+            IpcStreamAdapter adapter{call};
+            logic.BarBidiStream(&adapter);
+        });
+
+    std::cerr << "C++ process child: serving SIPC v1 over SYNURANG_IPC..." << std::endl;
+    try {
+        server.serve_child();
+    } catch (const std::exception& e) {
+        std::cerr << "serve_child failed: " << e.what() << std::endl;
         return 1;
     }
-
-    int fd = std::stoi(fd_str);
-    
-    // Ensure blocking mode for gRPC server start
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags != -1) {
-        fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
-    }
-
-    std::cerr << "C++ process child: starting gRPC server on fd " << fd << std::endl;
-
-    GreeterServiceImpl service;
-    ServerBuilder builder;
-    builder.RegisterService(&service);
-
-    std::unique_ptr<Server> server(builder.BuildAndStart());
-    if (!server) {
-        std::cerr << "Failed to start server" << std::endl;
-        return 1;
-    }
-
-    // Add the connected FD to the server
-    grpc::AddInsecureChannelFromFd(server.get(), fd);
-
-    std::cerr << "C++ process child: serving on fd " << fd << "..." << std::endl;
-    server->Wait();
     return 0;
 }

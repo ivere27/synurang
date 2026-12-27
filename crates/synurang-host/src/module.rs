@@ -2,6 +2,9 @@
 //! Tokio task; a bounded command queue serializes all foreign calls. This host
 //! has no dependency on the C runtime or the legacy plugin ABI.
 
+use crate::transport::{
+    CallOptions, CallStream, CancellationToken, Method, RpcError, RpcResult, Transport,
+};
 use futures_core::Stream;
 use futures_util::{stream, StreamExt};
 use libloading::Library;
@@ -13,9 +16,8 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
-        Arc, Condvar, Mutex, Weak,
+        Arc, Condvar, Mutex,
     },
-    time::Duration,
 };
 use tokio::{
     sync::{mpsc, oneshot, watch, Notify},
@@ -72,154 +74,6 @@ pub mod abi {
     }
 }
 
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("RPC {code}: {message}")]
-pub struct RpcError {
-    pub code: i32,
-    pub message: String,
-    /// Original serialized core.v1.Error, copied before the module frees it.
-    pub details: Vec<u8>,
-    request_closed: bool,
-}
-pub type RpcResult<T> = std::result::Result<T, RpcError>;
-
-impl RpcError {
-    pub fn new(code: i32, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-            details: Vec::new(),
-            request_closed: false,
-        }
-    }
-    /// The request side is closed while responses/status remain readable.
-    /// This is distinct from a terminal RPC failure, despite sharing Result.
-    pub fn is_request_closed(&self) -> bool {
-        self.request_closed
-    }
-    fn request_closed() -> Self {
-        let mut error = Self::new(9, "RPC request side is closed");
-        error.request_closed = true;
-        error
-    }
-    fn status(code: i32) -> Self {
-        Self::new(
-            code,
-            match code {
-                1 => "Call cancelled",
-                4 => "Deadline exceeded",
-                14 => "Host is closed",
-                _ => "RPC failed",
-            },
-        )
-    }
-    fn terminal(code: i32, details: Vec<u8>) -> Self {
-        fn varint(data: &[u8], pos: &mut usize) -> Option<u64> {
-            let mut value = 0;
-            for shift in (0..64).step_by(7) {
-                let byte = *data.get(*pos)?;
-                *pos += 1;
-                if shift == 63 && byte > 1 {
-                    return None;
-                }
-                value |= u64::from(byte & 127) << shift;
-                if byte < 128 {
-                    return Some(value);
-                }
-            }
-            None
-        }
-        let mut error = Self::status(code);
-        let mut pos = 0;
-        while let Some(tag) = varint(&details, &mut pos) {
-            match tag & 7 {
-                0 => {
-                    if varint(&details, &mut pos).is_none() {
-                        break;
-                    }
-                }
-                1 => {
-                    pos = pos.saturating_add(8);
-                }
-                2 => {
-                    let Some(size) =
-                        varint(&details, &mut pos).and_then(|n| usize::try_from(n).ok())
-                    else {
-                        break;
-                    };
-                    let Some(end) = pos.checked_add(size) else {
-                        break;
-                    };
-                    let Some(bytes) = details.get(pos..end) else {
-                        break;
-                    };
-                    if tag == 18 {
-                        error.message = String::from_utf8_lossy(bytes).into_owned();
-                    }
-                    pos = end;
-                }
-                5 => {
-                    pos = pos.saturating_add(4);
-                }
-                _ => break,
-            }
-        }
-        error.details = details;
-        error
-    }
-}
-
-#[derive(Clone, Default)]
-pub struct CancellationToken(Arc<Cancellation>);
-#[derive(Default)]
-struct Cancellation {
-    cancelled: AtomicBool,
-    hosts: Mutex<Vec<Weak<Control>>>,
-}
-impl CancellationToken {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn cancel(&self) {
-        self.0.cancelled.store(true, Ordering::Release);
-        for host in self
-            .0
-            .hosts
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(Weak::upgrade)
-        {
-            host.wake.notify_one();
-        }
-    }
-    pub fn is_cancelled(&self) -> bool {
-        self.0.cancelled.load(Ordering::Acquire)
-    }
-}
-
-#[derive(Clone, Default)]
-pub struct ModuleCallOptions {
-    pub timeout: Option<Duration>,
-    pub cancellation: Option<CancellationToken>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ModuleMethod {
-    pub path: String,
-    pub request_stream: bool,
-    pub response_stream: bool,
-}
-impl ModuleMethod {
-    pub fn new(path: impl Into<String>, request_stream: bool, response_stream: bool) -> Self {
-        Self {
-            path: path.into(),
-            request_stream,
-            response_stream,
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct ModuleOptions {
     pub capacity: usize,
@@ -236,7 +90,7 @@ impl Default for ModuleOptions {
 
 struct Control {
     closing: AtomicBool,
-    wake: Notify,
+    wake: Arc<Notify>,
     done: watch::Sender<Option<RpcResult<()>>>,
     progress: watch::Sender<()>,
     generation: Mutex<u64>,
@@ -461,7 +315,7 @@ impl CallState {
 }
 
 enum Operation {
-    Open(ModuleMethod, ModuleCallOptions, Option<Instant>),
+    Open(Method, CallOptions, Option<Instant>),
     Send(u64, Arc<[u8]>),
     HalfClose(u64),
     Receive(u64),
@@ -586,7 +440,7 @@ impl ModuleHost {
         let (done, _) = watch::channel(None);
         let control = Arc::new(Control {
             closing: AtomicBool::new(false),
-            wake: Notify::new(),
+            wake: Arc::new(Notify::new()),
             done,
             progress: watch::channel(()).0,
             generation: Mutex::new(0),
@@ -601,8 +455,8 @@ impl ModuleHost {
 
     pub async fn open(
         &self,
-        method: ModuleMethod,
-        options: ModuleCallOptions,
+        method: Method,
+        options: CallOptions,
     ) -> RpcResult<ModuleCall> {
         if self.client.control.closing.load(Ordering::Acquire) {
             return Err(RpcError::status(14));
@@ -648,14 +502,22 @@ impl ModuleHost {
         &self,
         path: impl Into<String>,
         request: &[u8],
-        options: ModuleCallOptions,
+        options: CallOptions,
     ) -> RpcResult<Vec<u8>> {
         let call = self
-            .open(ModuleMethod::new(path, false, false), options)
+            .open(Method::new(path, false, false), options)
             .await?;
         let result = async {
-            call.send(request).await?;
-            call.half_close().await?;
+            match call.send(request).await {
+                Ok(()) => {}
+                Err(e) if e.is_request_closed() => {}
+                Err(e) => return Err(e),
+            }
+            match call.half_close().await {
+                Ok(()) => {}
+                Err(e) if e.is_request_closed() => {}
+                Err(e) => return Err(e),
+            }
             call.single().await
         }
         .await;
@@ -666,14 +528,22 @@ impl ModuleHost {
         &self,
         path: impl Into<String>,
         request: &[u8],
-        options: ModuleCallOptions,
+        options: CallOptions,
     ) -> RpcResult<ModuleCall> {
         let call = self
-            .open(ModuleMethod::new(path, false, true), options)
+            .open(Method::new(path, false, true), options)
             .await?;
         if let Err(error) = async {
-            call.send(request).await?;
-            call.half_close().await
+            match call.send(request).await {
+                Ok(()) => {}
+                Err(e) if e.is_request_closed() => return Ok(()),
+                Err(e) => return Err(e),
+            }
+            match call.half_close().await {
+                Ok(()) => Ok(()),
+                Err(e) if e.is_request_closed() => Ok(()),
+                Err(e) => Err(e),
+            }
         }
         .await
         {
@@ -686,13 +556,13 @@ impl ModuleHost {
         &self,
         path: impl Into<String>,
         requests: S,
-        options: ModuleCallOptions,
+        options: CallOptions,
     ) -> RpcResult<Vec<u8>>
     where
         S: Stream<Item = Vec<u8>>,
     {
         let call = self
-            .open(ModuleMethod::new(path, true, false), options)
+            .open(Method::new(path, true, false), options)
             .await?;
         let sending = async {
             futures_util::pin_mut!(requests);
@@ -717,9 +587,9 @@ impl ModuleHost {
     pub async fn bidi(
         &self,
         path: impl Into<String>,
-        options: ModuleCallOptions,
+        options: CallOptions,
     ) -> RpcResult<ModuleCall> {
-        self.open(ModuleMethod::new(path, true, true), options)
+        self.open(Method::new(path, true, true), options)
             .await
     }
 
@@ -883,6 +753,35 @@ impl ModuleCall {
     }
 }
 
+impl CallStream for ModuleCall {
+    async fn send(&self, bytes: &[u8]) -> RpcResult<()> {
+        ModuleCall::send(self, bytes).await
+    }
+    async fn half_close(&self) -> RpcResult<()> {
+        ModuleCall::half_close(self).await
+    }
+    async fn recv(&self) -> RpcResult<Option<Vec<u8>>> {
+        ModuleCall::recv(self).await
+    }
+    fn cancel(&self) {
+        ModuleCall::cancel(self);
+    }
+    fn cancel_with_code(&self, code: i32) {
+        ModuleCall::cancel_with_code(self, code);
+    }
+    async fn close(&self) {
+        ModuleCall::close(self).await;
+    }
+}
+
+impl Transport for ModuleHost {
+    type Call = ModuleCall;
+
+    async fn open(&self, method: Method, options: CallOptions) -> RpcResult<Self::Call> {
+        ModuleHost::open(self, method, options).await
+    }
+}
+
 fn execute(
     native: &Native,
     calls: &mut HashMap<u64, Arc<CallState>>,
@@ -927,17 +826,7 @@ fn execute(
             token: options.cancellation,
         });
         if let Some(token) = &state.token {
-            let mut hosts = token.0.hosts.lock().unwrap();
-            hosts.retain(|host| host.strong_count() != 0);
-            if !hosts
-                .iter()
-                .any(|host| host.ptr_eq(&Arc::downgrade(&native.control)))
-            {
-                hosts.push(Arc::downgrade(&native.control));
-            }
-            if token.is_cancelled() {
-                native.control.wake.notify_one();
-            }
+            token.subscribe_notify(&native.control.wake);
         }
         calls.insert(id, state.clone());
         return Ok(Reply::Open(OpenLease {

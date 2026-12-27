@@ -89,3 +89,20 @@ then exercises them against each supplied module:
 ```sh
 bash test/call/test_java.sh /tmp/call-tests /path/to/c_module.so /path/to/rust_module.so
 ```
+
+## Lightweight Stream & IPC (`SIPC` v1)
+
+`IpcClient` implements `CallTransport` with zero JNI required for `tcp://` and
+reflective Java 16+ `unix://` connections. On Unix, `IpcClient.spawn` uses JNI
+`socketpair` (`fd:3`) when `libsynurang_jni` is loaded, falling back to a `0700`
+temp-dir UDS (or loopback `tcp://` on Windows). `pipe://` is rejected with code `12`:
+
+```java
+try (IpcProcess proc = IpcClient.spawn(Collections.singletonList("./child-process"))) {
+    GreeterClient client = new GreeterClient(proc.getClient());
+    Channel channel = new ModuleChannel(proc.getClient()); // optional grpc-java adapter
+    HelloReply reply = client.SayHello(request, Duration.ofSeconds(2)).join();
+}
+```
+
+See [IPC-RUNTIME.md](../IPC-RUNTIME.md) for the wire spec and migration guide.

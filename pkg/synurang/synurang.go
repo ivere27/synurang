@@ -1,20 +1,14 @@
-// Package synurang provides runtime support for FFI-based gRPC transport.
+// Package synurang provides 1st-gen runtime support for FFI-based gRPC transport
+// (compiled-in FfiClientConn and runtime-free PluginHost).
 //
-// This package enables "drop-in" replacement of standard gRPC clients with
-// FFI-based clients that route calls through in-process function calls instead
-// of network transport. It also supports "Process Mode" for parent-child IPC
-// using socketpair (Unix) or Named Pipes (Windows).
-//
-// For Go-to-Go FFI, zero-copy mode is used - proto.Message pointers are passed
-// directly without serialization.
+// For process/daemon IPC and network streams without gRPC server dependencies,
+// use the 2nd-gen lightweight SIPC v1 runtime in github.com/ivere27/synurang/pkg/ipc
+// together with pkg/module and pkg/callgrpc (see IPC-RUNTIME.md).
 //
 // Usage:
 //
 //	// Create FfiClientConn with your generated FfiServer
 //	conn := synurang.NewFfiClientConn(myFfiServer)
-//
-//	// OR: Start a child process with IPC
-//	conn, err := synurang.StartProcess(ctx, exec.Command("./child"))
 //
 //	// Use with standard gRPC generated clients
 //	client := pb.NewMyServiceClient(conn)

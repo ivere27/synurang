@@ -51,6 +51,10 @@ pub const TEMPLATE_FILES: &[(&str, &str)] = &[
         include_str!("../templates/go_module.go.tmpl"),
     ),
     (
+        "go_client.go.tmpl",
+        include_str!("../templates/go_client.go.tmpl"),
+    ),
+    (
         "c_module.h.tmpl",
         include_str!("../templates/c_module.h.tmpl"),
     ),
@@ -65,6 +69,10 @@ pub const TEMPLATE_FILES: &[(&str, &str)] = &[
     (
         "rust_module.rs.tmpl",
         include_str!("../templates/rust_module.rs.tmpl"),
+    ),
+    (
+        "rust_client.rs.tmpl",
+        include_str!("../templates/rust_client.rs.tmpl"),
     ),
     (
         "_rust_invoke.tmpl",
@@ -807,7 +815,7 @@ fn build_file_data(
                     index,
                     file,
                     output,
-                    is_streaming || (lang == "go" && mode_or_opt == "module"),
+                    is_streaming || (lang == "go" && matches!(mode_or_opt, "module" | "client")),
                     &mut go_imports,
                 ),
                 input_python_type: qualify_python_type(input, &mut python_imports),
@@ -2301,6 +2309,7 @@ pub fn select_template(lang: &str, mode_or_opt: &str) -> Option<&'static str> {
     Some(match lang {
         "go" => match mode_or_opt {
             "module" => "go_module.go.tmpl",
+            "client" => "go_client.go.tmpl",
             "plugin_server" => "go_plugin_server.go.tmpl",
             "plugin_client" => "go_plugin_client.go.tmpl",
             _ => "go_default.go.tmpl",
@@ -2313,6 +2322,7 @@ pub fn select_template(lang: &str, mode_or_opt: &str) -> Option<&'static str> {
         },
         "rust" => match mode_or_opt {
             "module" => "rust_module.rs.tmpl",
+            "client" => "rust_client.rs.tmpl",
             "plugin_server" => "rust_plugin_server.rs.tmpl",
             "native" => "rust_native.rs.tmpl",
             "wasm" => "rust_wasm.rs.tmpl",
@@ -2401,6 +2411,12 @@ fn output_filename_with_mode(file: &FileInfo, lang: &str, mode: &str, ext: &str)
     }
     if mode == "wasm" && lang == "rust" {
         return format!("{base}_wasm.rs");
+    }
+    if mode == "client" && lang == "rust" {
+        return format!("{base}_client.rs");
+    }
+    if mode == "client" && lang == "go" {
+        return format!("{base}_client.pb.go");
     }
     if mode == "lite" {
         return match lang {
@@ -2609,5 +2625,115 @@ mod c_symbol_tests {
         assert!(error.contains("unknown enum_names value"), "{error}");
         // A rejected value must not change the style either.
         assert!(!short_enum_names());
+    }
+
+    #[test]
+    fn go_client_imports_external_unary_output_and_handles_empty_service() {
+        use prost_types::{
+            DescriptorProto, FileDescriptorProto, FileOptions, MethodDescriptorProto,
+            ServiceDescriptorProto,
+        };
+
+        let engine = TemplateEngine::new(TEMPLATE_FILES).unwrap();
+
+        let ext_file = FileDescriptorProto {
+            name: Some("ext/types.proto".to_string()),
+            package: Some("ext.v1".to_string()),
+            options: Some(FileOptions {
+                go_package: Some("example.com/project/gen/ext;ext".to_string()),
+                ..Default::default()
+            }),
+            message_type: vec![DescriptorProto {
+                name: Some("Reply".to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let svc_file = FileDescriptorProto {
+            name: Some("api/greeter.proto".to_string()),
+            package: Some("api.v1".to_string()),
+            dependency: vec!["ext/types.proto".to_string()],
+            options: Some(FileOptions {
+                go_package: Some("example.com/project/gen/api;api".to_string()),
+                ..Default::default()
+            }),
+            message_type: vec![DescriptorProto {
+                name: Some("Request".to_string()),
+                ..Default::default()
+            }],
+            service: vec![ServiceDescriptorProto {
+                name: Some("Greeter".to_string()),
+                method: vec![MethodDescriptorProto {
+                    name: Some("Greet".to_string()),
+                    input_type: Some(".api.v1.Request".to_string()),
+                    output_type: Some(".ext.v1.Reply".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let index = DescriptorIndex::new(&[ext_file, svc_file], &BTreeMap::new());
+        let file = index.file("api/greeter.proto").unwrap();
+        let mut resp = CodeGeneratorResponse::default();
+        generate_from_template(
+            &mut resp,
+            &engine,
+            &index,
+            file,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            "go",
+            "client",
+        )
+        .unwrap();
+        assert_eq!(resp.file.len(), 1);
+        let content = resp.file[0].content.as_deref().unwrap();
+        assert!(
+            content.contains(r#"ext "example.com/project/gen/ext""#),
+            "expected external output import in generated Go client:\n{content}"
+        );
+        assert!(
+            content.contains("*ext.Reply"),
+            "expected qualified external output type in generated Go client:\n{content}"
+        );
+
+        // Empty service (0 methods) must not produce an unused "context" import error.
+        let empty_svc_file = FileDescriptorProto {
+            name: Some("api/empty.proto".to_string()),
+            package: Some("api.v1".to_string()),
+            options: Some(FileOptions {
+                go_package: Some("example.com/project/gen/api;api".to_string()),
+                ..Default::default()
+            }),
+            service: vec![ServiceDescriptorProto {
+                name: Some("EmptyService".to_string()),
+                method: Vec::new(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let empty_index = DescriptorIndex::new(&[empty_svc_file], &BTreeMap::new());
+        let empty_file = empty_index.file("api/empty.proto").unwrap();
+        let mut empty_resp = CodeGeneratorResponse::default();
+        generate_from_template(
+            &mut empty_resp,
+            &engine,
+            &empty_index,
+            empty_file,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            "go",
+            "client",
+        )
+        .unwrap();
+        let empty_content = empty_resp.file[0].content.as_deref().unwrap();
+        assert!(
+            !empty_content.contains("\"context\"")
+                || empty_content.contains("var _ context.Context"),
+            "empty service generated unused context import:\n{empty_content}"
+        );
     }
 }

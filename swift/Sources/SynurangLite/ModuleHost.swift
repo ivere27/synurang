@@ -39,9 +39,31 @@ public struct ModuleRpcError: Error, Sendable, CustomStringConvertible {
     }
 }
 
+public struct IpcMetadataEntry: Sendable, Equatable {
+    public let key: String
+    public let value: Data
+
+    public init(key: String, value: Data) {
+        self.key = key
+        self.value = value
+    }
+
+    public static func text(_ key: String, _ value: String) -> IpcMetadataEntry {
+        IpcMetadataEntry(key: key, value: Data(value.utf8))
+    }
+
+    public var textValue: String? {
+        String(data: value, encoding: .utf8)
+    }
+}
+
 public struct ModuleCallOptions: Sendable {
     public var timeoutMilliseconds: UInt64?
-    public init(timeoutMilliseconds: UInt64? = nil) { self.timeoutMilliseconds = timeoutMilliseconds }
+    public var metadata: [IpcMetadataEntry]
+    public init(timeoutMilliseconds: UInt64? = nil, metadata: [IpcMetadataEntry] = []) {
+        self.timeoutMilliseconds = timeoutMilliseconds
+        self.metadata = metadata
+    }
 }
 
 /// The peer closed its request side. Responses and terminal status are still readable.
@@ -60,6 +82,11 @@ public protocol ModuleCallChannel: Sendable {
     func receive() async throws -> Data?
     func cancel() async
     func close() async
+    func trailers() async -> [IpcMetadataEntry]
+}
+
+public extension ModuleCallChannel {
+    func trailers() async -> [IpcMetadataEntry] { [] }
 }
 
 /// An independently owned module instance. Its actor serializes all native entry

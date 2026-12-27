@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>The core uses CompletableFuture and has no gRPC or coroutine dependency.
  * Kotlin applications can await these futures using their coroutine adapter.
  */
-public final class ModuleHost implements AutoCloseable {
+public final class ModuleHost implements CallTransport {
     final ScheduledExecutorService loop;
     final Executor completions;
     final Set<ModuleCall> calls = new HashSet<>();
@@ -82,10 +82,31 @@ public final class ModuleHost implements AutoCloseable {
 
     public CompletableFuture<byte[]> unary(String method, byte[] request, Duration timeout) {
         ModuleCall call = open(method, false, false, timeout);
-        CompletableFuture<byte[]> result = call.send(request).thenCompose(ignored -> call.halfClose())
+        CompletableFuture<byte[]> result = ignoreRequestClosed(call.send(request))
+            .thenCompose(ignored -> ignoreRequestClosed(call.halfClose()))
             .thenCompose(ignored -> call.result());
         result.whenComplete((value, error) -> { if (error != null) call.close(); });
         return result;
+    }
+
+    private static CompletableFuture<Void> ignoreRequestClosed(CompletableFuture<Void> future) {
+        CompletableFuture<Void> out = new CompletableFuture<>();
+        future.whenComplete((value, error) -> {
+            if (error == null) {
+                out.complete(null);
+                return;
+            }
+            Throwable cause = error;
+            while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) {
+                cause = cause.getCause();
+            }
+            if (cause instanceof RequestClosedException) {
+                out.complete(null);
+            } else {
+                out.completeExceptionally(cause);
+            }
+        });
+        return out;
     }
 
     <T> void complete(CompletableFuture<T> future, T value, Throwable error) {

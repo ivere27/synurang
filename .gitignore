@@ -23,7 +23,7 @@
 
 # .NET build artifacts
 *.pdb
-**/bin/Debug/
+**/bin/
 **/obj/
 
 # test

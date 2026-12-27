@@ -16,12 +16,16 @@
 //        -cp build/java/libs/java.jar:java/libs/*:test/host/java \
 //        JavaHostTest
 
+import io.github.ivere27.synurang.IpcClient;
+import io.github.ivere27.synurang.IpcProcess;
+import io.github.ivere27.synurang.ModuleChannel;
 import io.github.ivere27.synurang.PluginHost;
 import io.github.ivere27.synurang.PluginStream;
 import io.github.ivere27.synurang.FfiError;
 import io.github.ivere27.synurang.SynurangChannel;
 
 import io.grpc.CallOptions;
+import io.grpc.Channel;
 import io.grpc.ClientCall;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
@@ -34,6 +38,7 @@ import java.io.File;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -623,28 +628,35 @@ public class JavaHostTest {
     }
 
     static void testProcessMode() {
-        System.out.println("\n\u25b6 Testing Process Mode");
-        // ProcessHost requires the child executable to print SYNURANG_PORT:<port>
-        // This test requires the Go process server to be built.
-        String executable = "bin/synurang-process-server";
+        System.out.println("\n\u25b6 Testing Process Mode (SIPC v1)");
+        boolean isWindows = System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win");
+        String executable = isWindows ? "bin/process_child.exe" : "bin/process_child";
         if (!new File(executable).exists()) {
             System.out.println("  \u26a0 SKIP: Process server not found: " + executable);
             skipped++;
             return;
         }
 
-        try {
-            var proc = io.github.ivere27.synurang.ProcessHost.start(executable);
-            if (proc.isSocketpairMode()) {
-                System.out.println("  Process started (socketpair mode, pid=" + proc.getPid() + ")");
-            } else {
-                System.out.println("  Process started, target: " + proc.target());
-            }
-
-            System.out.println("  \u2713 Process mode startup OK");
+        try (IpcProcess proc = IpcClient.spawn(Collections.singletonList(executable))) {
+            System.out.println("  [1/2] \u2713 Process mode startup OK");
             passed++;
 
-            proc.close();
+            System.out.print("  [2/2] GoGreeterService/Bar RPC over SIPC v1... ");
+            Channel ch = new ModuleChannel(proc.getClient());
+            MethodDescriptor<byte[], byte[]> md = methodDesc(
+                    MethodDescriptor.MethodType.UNARY,
+                    "example.v1.GoGreeterService/Bar");
+            byte[] resp = ClientCalls.blockingUnaryCall(
+                    ch,
+                    md,
+                    CallOptions.DEFAULT.withDeadlineAfter(3, TimeUnit.SECONDS),
+                    makeHelloRequest("JavaProcess"));
+            String msg = extractMessage(resp);
+            if (!msg.contains("JavaProcess")) {
+                throw new Exception("unexpected response: " + msg);
+            }
+            System.out.println("\u2713 " + msg);
+            passed++;
         } catch (Exception e) {
             System.out.println("  \u2717 " + e.getMessage());
             failed++;

@@ -1,36 +1,76 @@
-// Process mode entry point - gRPC server over IPC
+// Process mode child entry point — zero-gRPC SIPC v1 server over pkg/ipc.
 package main
 
 import (
+	"context"
+	"errors"
+	"io"
 	"log"
-	"net"
 
-	"github.com/ivere27/synurang/example/go/service"
+	"github.com/ivere27/synurang/example/go/logic"
 	pb "github.com/ivere27/synurang/example/pkg/api"
-	"github.com/ivere27/synurang/pkg/synurang"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/health"
-	"google.golang.org/grpc/health/grpc_health_v1"
+	"github.com/ivere27/synurang/pkg/ipc"
+	"github.com/ivere27/synurang/pkg/module"
 )
 
 func main() {
-	ln, err := synurang.NewIPCListener()
-	if err != nil {
-		log.Fatalf("NewIPCListener failed: %v", err)
-	}
+	greeter := logic.NewGreeterLogic("go-process")
+	inst := module.New()
 
-	server := grpc.NewServer()
+	_ = inst.Register("/example.v1.GoGreeterService/Bar", false, false, func(c *module.Call) error {
+		req := &pb.HelloRequest{}
+		if err := c.Recv(req); err != nil {
+			return err
+		}
+		msg, from := greeter.Bar(req.Name)
+		return c.Send(&pb.HelloResponse{Message: msg, From: from})
+	})
+	_ = inst.Register("/example.v1.GoGreeterService/BarServerStream", false, true, func(c *module.Call) error {
+		req := &pb.HelloRequest{}
+		if err := c.Recv(req); err != nil {
+			return err
+		}
+		var sendErr error
+		greeter.BarServerStream(req.Name, func(msg, from string, _, _ int) bool {
+			sendErr = c.Send(&pb.HelloResponse{Message: msg, From: from})
+			return sendErr == nil
+		})
+		return sendErr
+	})
+	_ = inst.Register("/example.v1.GoGreeterService/BarClientStream", true, false, func(c *module.Call) error {
+		var names []string
+		for {
+			req := &pb.HelloRequest{}
+			err := c.Recv(req)
+			if errors.Is(err, io.EOF) {
+				msg, from := greeter.BarClientStream(names)
+				return c.Send(&pb.HelloResponse{Message: msg, From: from})
+			}
+			if err != nil {
+				return err
+			}
+			names = append(names, req.Name)
+		}
+	})
+	_ = inst.Register("/example.v1.GoGreeterService/BarBidiStream", true, true, func(c *module.Call) error {
+		for {
+			req := &pb.HelloRequest{}
+			err := c.Recv(req)
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			msg, from := greeter.BarBidiStream(req.Name, req.Language)
+			if err := c.Send(&pb.HelloResponse{Message: msg, From: from}); err != nil {
+				return err
+			}
+		}
+	})
 
-	// Register health service
-	hs := health.NewServer()
-	hs.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
-	grpc_health_v1.RegisterHealthServer(server, hs)
-
-	// Register greeter service using shared implementation
-	pb.RegisterGoGreeterServiceServer(server, service.NewGreeterServiceServerWithSource("go-process"))
-
-	log.Println("Go process child: serving gRPC over IPC...")
-	if err := server.Serve(ln); err != nil && err != net.ErrClosed {
-		log.Fatalf("Serve failed: %v", err)
+	log.Println("Go process child: serving SIPC v1 over SYNURANG_IPC...")
+	if err := ipc.NewServer(inst).ServeChild(context.Background()); err != nil {
+		log.Fatalf("ServeChild failed: %v", err)
 	}
 }

@@ -520,7 +520,7 @@ void TestProcessMode()
 {
     Console.WriteLine("\n> Testing Process Mode");
 
-    string executable = "bin/process_child";
+    string executable = OperatingSystem.IsWindows() ? "bin/process_child.exe" : "bin/process_child";
     if (!File.Exists(executable))
     {
         Console.WriteLine("  ! SKIP: Process server not found: " + executable);
@@ -530,41 +530,29 @@ void TestProcessMode()
 
     try
     {
-        using var proc = ProcessHost.Start(executable);
-        if (proc.IsSocketpairMode)
-            Console.WriteLine($"  Process started (socketpair mode, pid={proc.Pid})");
-        else
-            Console.WriteLine($"  Process started, target: {proc.Target}");
-
-        Console.WriteLine("  [1/2] OK Process mode startup OK");
+        using var proc = StartIpcProcess(executable);
+        Console.WriteLine("  [1/2] OK Process mode startup OK (SIPC v1)");
         passed++;
 
-        if (proc.IsSocketpairMode)
+        Console.Write("  [2/2] GoGreeterService/Bar RPC over SIPC v1... ");
+        var invoker = new ModuleCallInvoker(proc.Client);
+        var method = MakeMethod(MethodType.Unary, "example.v1.GoGreeterService/Bar");
+        byte[] resp = invoker.BlockingUnaryCall(
+            method,
+            null,
+            new CallOptions(deadline: DateTime.UtcNow.AddSeconds(3)),
+            MakeHelloRequest("CSharpProcess"));
+
+        string msg = ExtractMessage(resp);
+        if (msg.Contains("CSharpProcess"))
         {
-            Console.WriteLine("  [2/2] SKIP Health RPC check in socketpair mode");
-            skipped++;
+            Console.WriteLine("OK " + msg);
+            passed++;
         }
         else
         {
-            Console.Write("  [2/2] Health RPC over process channel... ");
-            var invoker = proc.Channel.CreateCallInvoker();
-            var method = MakeMethod(MethodType.Unary, "grpc.health.v1.Health/Check");
-            byte[] resp = invoker.BlockingUnaryCall(
-                method,
-                null,
-                new CallOptions(deadline: DateTime.UtcNow.AddSeconds(3)),
-                Array.Empty<byte>());
-
-            if (resp.Length >= 2 && resp[0] == 0x08 && resp[1] == 0x01)
-            {
-                Console.WriteLine("OK SERVING");
-                passed++;
-            }
-            else
-            {
-                Console.WriteLine("FAIL unexpected health response");
-                failed++;
-            }
+            Console.WriteLine("FAIL unexpected response: " + msg);
+            failed++;
         }
     }
     catch (Exception e)
@@ -572,4 +560,17 @@ void TestProcessMode()
         Console.WriteLine("  FAIL " + e.Message);
         failed++;
     }
+}
+
+static SyncIpcProcess StartIpcProcess(string executable)
+{
+    return new SyncIpcProcess(IpcClient.SpawnAsync(executable).GetAwaiter().GetResult());
+}
+
+sealed class SyncIpcProcess : IDisposable
+{
+    private readonly IpcProcess _inner;
+    public IpcClient Client => _inner.Client;
+    public SyncIpcProcess(IpcProcess inner) => _inner = inner;
+    public void Dispose() => _inner.DisposeAsync().AsTask().GetAwaiter().GetResult();
 }

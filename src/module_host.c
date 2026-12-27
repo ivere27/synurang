@@ -4,10 +4,15 @@
 #include <stdio.h>
 #ifdef _WIN32
 #include <windows.h>
-#define THREAD_LOCAL __declspec(thread)
 #else
 #include <dlfcn.h>
 #include <pthread.h>
+#endif
+#if defined(_MSC_VER)
+#define THREAD_LOCAL __declspec(thread)
+#elif defined(__GNUC__) || defined(__clang__)
+#define THREAD_LOCAL __thread
+#else
 #define THREAD_LOCAL _Thread_local
 #endif
 struct SynurangHost {

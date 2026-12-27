@@ -1,13 +1,13 @@
+import io.github.ivere27.synurang.IpcClient;
+import io.github.ivere27.synurang.IpcProcess;
+import io.github.ivere27.synurang.ModuleChannel;
 import io.github.ivere27.synurang.PluginHost;
 import io.github.ivere27.synurang.PluginStream;
-import io.github.ivere27.synurang.ProcessHost;
 import io.github.ivere27.synurang.SynurangChannel;
 
 import io.grpc.CallOptions;
 import io.grpc.Channel;
 import io.grpc.ClientCall;
-import io.grpc.ManagedChannel;
-import io.grpc.ManagedChannelBuilder;
 import io.grpc.Metadata;
 import io.grpc.MethodDescriptor;
 import io.grpc.Status;
@@ -23,6 +23,7 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -214,9 +215,9 @@ public class JavaHostBruteTest {
     }
 
     private static BruteResult runProcessBrute(Duration totalDuration, Duration phaseDuration, int workers) throws Exception {
-        String child = resolvePath(exeName("bin/process_child_tcp"));
+        String child = resolvePath(exeName("bin/process_child"));
         if (!new File(child).exists()) {
-            throw new RuntimeException("process child not found: " + child + " (run `make build_process_tcp_child`)");
+            throw new RuntimeException("process child not found: " + child + " (run `make build_process_example`)");
         }
 
         BruteResult out = new BruteResult();
@@ -237,33 +238,14 @@ public class JavaHostBruteTest {
 
             System.out.println();
             System.out.println("▶ Process phase round " + round + ": " + child);
-            ProcessHost proc = null;
-            ManagedChannel managed = null;
-            try {
-                proc = ProcessHost.start(child);
-                Channel ch;
-                if (proc.isSocketpairMode()) {
-                    ch = (Channel) proc.channel();
-                } else {
-                    managed = ManagedChannelBuilder.forTarget(proc.target())
-                            .usePlaintext()
-                            .build();
-                    ch = managed;
-                }
+            try (IpcProcess proc = IpcClient.spawn(Collections.singletonList(child))) {
+                Channel ch = new ModuleChannel(proc.getClient());
                 BruteResult phaseRes = runChannelPhase(ch, phase, workers, round * 917L, "process");
                 out.ops += phaseRes.ops;
                 out.expected += phaseRes.expected;
                 out.unexpected += phaseRes.unexpected;
                 if (phaseRes.unexpected > 0) {
                     throw new RuntimeException("process round " + round + " had " + phaseRes.unexpected + " unexpected errors");
-                }
-            } finally {
-                if (managed != null) {
-                    managed.shutdownNow();
-                    managed.awaitTermination(3, TimeUnit.SECONDS);
-                }
-                if (proc != null) {
-                    proc.close();
                 }
             }
         }
@@ -385,6 +367,7 @@ public class JavaHostBruteTest {
         final byte[][] result = new byte[1][];
         final Status[] status = new Status[1];
         final CountDownLatch latch = new CountDownLatch(1);
+        final Object readyLock = new Object();
 
         ClientCall<byte[], byte[]> call = channel.newCall(MD_CLIENT, withTimeout(rnd));
         call.start(new ClientCall.Listener<byte[]>() {
@@ -394,18 +377,34 @@ public class JavaHostBruteTest {
             }
 
             @Override
+            public void onReady() {
+                synchronized (readyLock) {
+                    readyLock.notifyAll();
+                }
+            }
+
+            @Override
             public void onClose(Status st, Metadata trailers) {
                 status[0] = st;
                 latch.countDown();
+                synchronized (readyLock) {
+                    readyLock.notifyAll();
+                }
             }
         }, new Metadata());
         call.request(2);
 
         int count = 1 + rnd.nextInt(20);
         for (int i = 0; i < count; i++) {
+            awaitCallReady(call, latch, readyLock);
+            if (latch.getCount() == 0) {
+                break;
+            }
             call.sendMessage(makeHelloRequest("cs-" + workerId + "-" + i + "-" + rnd.nextInt(Integer.MAX_VALUE)));
         }
-        call.halfClose();
+        if (latch.getCount() > 0) {
+            call.halfClose();
+        }
 
         if (!latch.await(10, TimeUnit.SECONDS)) {
             throw new RuntimeException("client-stream timeout");
@@ -423,6 +422,7 @@ public class JavaHostBruteTest {
         final List<byte[]> received = new ArrayList<>();
         final Status[] status = new Status[1];
         final CountDownLatch latch = new CountDownLatch(1);
+        final Object readyLock = new Object();
 
         ClientCall<byte[], byte[]> call = channel.newCall(MD_BIDI, withTimeout(rnd));
         call.start(new ClientCall.Listener<byte[]>() {
@@ -433,18 +433,34 @@ public class JavaHostBruteTest {
             }
 
             @Override
+            public void onReady() {
+                synchronized (readyLock) {
+                    readyLock.notifyAll();
+                }
+            }
+
+            @Override
             public void onClose(Status st, Metadata trailers) {
                 status[0] = st;
                 latch.countDown();
+                synchronized (readyLock) {
+                    readyLock.notifyAll();
+                }
             }
         }, new Metadata());
         call.request(1);
 
         int count = 1 + rnd.nextInt(12);
         for (int i = 0; i < count; i++) {
+            awaitCallReady(call, latch, readyLock);
+            if (latch.getCount() == 0) {
+                break;
+            }
             call.sendMessage(makeHelloRequest("bs-" + workerId + "-" + i + "-" + rnd.nextInt(Integer.MAX_VALUE)));
         }
-        call.halfClose();
+        if (latch.getCount() > 0) {
+            call.halfClose();
+        }
 
         if (!latch.await(10, TimeUnit.SECONDS)) {
             throw new RuntimeException("bidi timeout");
@@ -454,6 +470,15 @@ public class JavaHostBruteTest {
         }
         if (received.isEmpty()) {
             throw new RuntimeException("bidi returned zero responses");
+        }
+    }
+
+    private static void awaitCallReady(ClientCall<?, ?> call, CountDownLatch latch, Object readyLock)
+            throws InterruptedException {
+        synchronized (readyLock) {
+            while (latch.getCount() > 0 && !call.isReady()) {
+                readyLock.wait(10);
+            }
         }
     }
 

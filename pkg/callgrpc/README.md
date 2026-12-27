@@ -1,37 +1,47 @@
-# gRPC clients over native modules
+# gRPC Client & Server Adapters over Synurang Modules and IPC
 
-`callgrpc.Conn` implements `grpc.ClientConnInterface` using the versioned native
-module host. Standard generated gRPC clients can call C, C++, Rust, and Go
-providers without a network connection or service-name argument:
+`pkg/callgrpc` bridges standard `google.golang.org/grpc` clients and servers
+onto the zero-gRPC Synurang call runtime (`pkg/call`, `pkg/module`, `pkg/ipc`):
+
+## 1. Standard gRPC Clients over FFI or Lightweight IPC (`callgrpc.New`)
+
+`callgrpc.Conn` implements `grpc.ClientConnInterface` over any `call.Transport`
+(`*call.Module` for in-process FFI, or `*ipc.Client` for UDS/Named Pipe/socketpair/TCP):
 
 ```go
-module, err := call.Load("./greeter.so", 16)
-if err != nil {
-    return err
-}
-defer module.Close()
+// In-process FFI module:
+mod, _ := call.Load("./greeter.so", 16)
+defer mod.Close()
+client := pb.NewGreeterClient(callgrpc.New(mod))
 
-client := pb.NewGreeterClient(callgrpc.New(module))
-reply, err := client.SayHello(ctx, request)
+// Or lightweight zero-gRPC IPC/TCP daemon or spawned child:
+ipcClient, _ := ipc.Connect(ctx, "unix:///tmp/greeter.sock")
+defer ipcClient.Close()
+client = pb.NewGreeterClient(callgrpc.New(ipcClient))
 ```
 
 All four RPC shapes use the same call lifecycle. Bidi streams exchange messages
 before `CloseSend`. Context deadlines and cancellation reach the provider and
-release the native call. Unary and client-streaming replies wait for successful
-terminal status before returning. The host serializes native entry per instance;
-Go callers can concurrently send and receive, and queues remain bounded.
+release the call. Provider failures preserve their gRPC status and decode
+`core.v1.Error` into standard gRPC status details (`synurang-error-bin` and
+`grpc-status-details-bin`).
 
-Provider failures preserve their gRPC status and decode `core.v1.Error` into
-standard gRPC status details. Trailers carry the original `synurang-error-bin`
-payload and the encoded `grpc-status-details-bin` status. The adapter supports
-header/trailer collection, `OnFinish`, and message-size limits. Request metadata,
-credentials, compression, custom codecs, and network-specific options are
-rejected explicitly when supplied. Closing the adapter's borrowed module is
-the caller's responsibility.
+## 2. Standard HTTP/2 gRPC Server over `pkg/module.Instance` (`callgrpc.NewServer`)
 
-Build native providers and run the actual Go host and generated gRPC client
-conformance with the race detector:
+Expose any `mode=module` service registered on a `*module.Instance` directly as
+a standard HTTP/2 gRPC server (compatible with `grpcurl`, Envoy, and external
+gRPC clients) without rewriting service handlers:
 
-```sh
-bash test/call/test_go.sh /path/to/c_module.so /path/to/rust_module.so /path/to/go_module.so
+```go
+inst := module.New()
+pb.RegisterGreeterModule(inst, myService{})
+
+// Serve simultaneously over lightweight IPC AND standard HTTP/2 gRPC:
+go ipc.NewServer(inst).ListenAndServe("unix:///tmp/greeter.sock")
+grpcSrv := callgrpc.NewServer(inst)
+grpcSrv.Serve(tcpListener)
 ```
+
+`callgrpc.NewServer` installs a hybrid protobuf/raw-bytes codec (`RawCodec()`)
+and `ServerHandler(inst)` so standard gRPC services (such as `grpc_health_v1`)
+can also be registered alongside `module.Instance` on the same `*grpc.Server`.

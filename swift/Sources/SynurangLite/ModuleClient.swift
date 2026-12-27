@@ -8,8 +8,12 @@ public enum ModuleClient {
     ) async throws -> Response {
         let call = try await transport.open(path: path, requestStream: false, responseStream: false, options: options)
         do {
-            try await call.send(encode(request))
-            try await call.halfClose()
+            do {
+                try await call.send(encode(request))
+                try await call.halfClose()
+            } catch is ModuleRequestClosedError {
+                // Proceed to receive() so the server's terminal status and details surface.
+            }
             let response = try await one(call: call, decode: decode)
             await call.close()
             return response
@@ -29,8 +33,15 @@ public enum ModuleClient {
     ) -> ModuleResponses<Response> {
         ModuleResponses(start: {
             let call = try await transport.open(path: path, requestStream: false, responseStream: true, options: options)
-            do { try await call.send(encode(request)); try await call.halfClose(); return call }
-            catch { await call.close(); throw error }
+            do {
+                do {
+                    try await call.send(encode(request))
+                    try await call.halfClose()
+                } catch is ModuleRequestClosedError {
+                    // Proceed to receive() so the server's terminal status and details surface.
+                }
+                return call
+            } catch { await call.close(); throw error }
         }, decode: decode)
     }
 

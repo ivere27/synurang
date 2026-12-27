@@ -7,6 +7,7 @@ export interface Method {
 export interface CallOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
+  metadata?: Array<[string, Uint8Array]>;
 }
 export class RpcError extends Error {
   constructor(public readonly code: number, message: string,
@@ -67,27 +68,41 @@ function statusError(code: number, details = new Uint8Array()): RpcError {
   let message = code === 1 ? 'Call cancelled' : code === 4 ? 'Deadline exceeded' : `RPC failed (${code})`;
   try {
     let pos = 0;
-    const uint = () => {
-      let result = 0, shift = 0;
-      while (pos < details.length && shift < 53) {
+    const readVarint64 = (): bigint => {
+      let result = 0n;
+      let shift = 0n;
+      for (let i = 0; i < 10; i++) {
+        if (pos >= details.length) throw new Error('Truncated varint');
         const b = details[pos++];
-        result += (b & 127) * 2 ** shift;
-        if (!(b & 128)) return result;
-        shift += 7;
+        if (i === 9 && (b >= 0x80 || b > 0x01)) {
+          throw new Error('Malformed varint');
+        }
+        result |= BigInt(b & 0x7f) << shift;
+        if ((b & 0x80) === 0) return result;
+        shift += 7n;
       }
       throw new Error('Malformed varint');
     };
     while (pos < details.length) {
-      const tag = uint();
-      if ((tag & 7) === 2) {
-        const size = uint();
-        if (size > details.length - pos) break;
-        if (tag === 18) message = new TextDecoder().decode(details.subarray(pos, pos + size));
+      const tag = readVarint64();
+      const wire = Number(tag & 7n);
+      if (wire === 2) {
+        const sizeBig = readVarint64();
+        if (sizeBig > BigInt(details.length - pos)) break;
+        const size = Number(sizeBig);
+        if (tag === 18n) message = new TextDecoder().decode(details.subarray(pos, pos + size));
         pos += size;
-      } else if ((tag & 7) === 0) uint();
-      else if ((tag & 7) === 1) pos += 8;
-      else if ((tag & 7) === 5) pos += 4;
-      else break;
+      } else if (wire === 0) {
+        readVarint64();
+      } else if (wire === 1) {
+        if (details.length - pos < 8) break;
+        pos += 8;
+      } else if (wire === 5) {
+        if (details.length - pos < 4) break;
+        pos += 4;
+      } else {
+        break;
+      }
     }
   } catch { /* Keep the transport status even if details are malformed. */ }
   return new RpcError(code, message, details);
@@ -455,8 +470,12 @@ export async function unary<I, O>(transport: Transport, method: Method, request:
     : transport.open(method, options));
   try {
     if (!prepared) {
-      await call.send(input.encode(request));
-      await call.halfClose();
+      try {
+        await call.send(input.encode(request));
+        await call.halfClose();
+      } catch (error) {
+        if (!(error && typeof error === 'object' && 'name' in error && error.name === 'RequestClosedError')) throw error;
+      }
     }
     return await single(call, output);
   } finally { await call.close(); }
@@ -469,8 +488,12 @@ export async function* serverStream<I, O>(transport: Transport, method: Method, 
     : transport.open(method, options));
   try {
     if (!prepared) {
-      await call.send(input.encode(request));
-      await call.halfClose();
+      try {
+        await call.send(input.encode(request));
+        await call.halfClose();
+      } catch (error) {
+        if (!(error && typeof error === 'object' && 'name' in error && error.name === 'RequestClosedError')) throw error;
+      }
     }
     for (;;) {
       const data = await call.recv();

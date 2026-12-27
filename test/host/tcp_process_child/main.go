@@ -1,8 +1,10 @@
-// TCP process child for Dart/Java process-mode tests.
+// Standalone TCP gRPC reference server used by TypeScript grpc_plugin_e2e
+// (test/test_typescript_grpc_plugin.sh / test/typescript/grpc_plugin_e2e.ts).
 //
-// It reads SYNURANG_IPC and binds a TCP listener, then prints:
+// It reads SYNURANG_IPC (defaulting to 127.0.0.1:0) and binds a TCP listener,
+// then prints:
 //   SYNURANG_PORT:<port>
-// so parents can connect.
+// so the test harness can connect a standard @grpc/grpc-js client.
 package main
 
 import (
