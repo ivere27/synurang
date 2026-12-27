@@ -77,7 +77,7 @@ cargo build --quiet --manifest-path test/ipc/rust_peer/Cargo.toml
 RUST_TARGET_DIR="$(cargo metadata --manifest-path test/ipc/rust_peer/Cargo.toml --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 RUST_PEER="$RUST_TARGET_DIR/debug/synurang-ipc-e2e"
 GO_PEER="$OUT_DIR/go_peer"
-go build -o "$GO_PEER" ./test/ipc/go_peer
+go build -tags synurang_call_conformance -o "$GO_PEER" ./test/ipc/go_peer
 
 echo "==> Building C# E2E peer..."
 dotnet build --nologo -v quiet -c Release \

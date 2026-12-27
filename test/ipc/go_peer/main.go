@@ -1,3 +1,5 @@
+//go:build synurang_call_conformance
+
 package main
 
 import (
