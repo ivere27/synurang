@@ -1,3 +1,10 @@
+## 0.8.2
+
+*   **Lightweight Stream & IPC Runtime (`SIPC` v1)**: Added the zero-gRPC multiplexed `SIPC` v1 RPC protocol over Unix domain sockets (`unix://`), Windows named pipes (`pipe://`), TCP (`tcp://`), 1:1 spawned child processes (`SYNURANG_IPC`), and custom duplex streams across Rust, Go, TypeScript, Python, C#, Dart, Java, C++, and Swift. See [IPC-RUNTIME.md](IPC-RUNTIME.md).
+*   **1st-gen gRPC process mode removed**: Removed legacy `ProcessHost` / `SynurangProcess` / `StartProcess` / `NewIPCListener` process-mode implementations across Rust, Go, C#, Dart, Java, and C++ in favor of the unified `mode=module` / `mode=client` IPC runtime.
+*   **gRPC bridge & runtime updates**: Added Go `pkg/callgrpc` gRPC server bridge support, updated `protoc-gen-synurang-ffi` client generation templates for Go, Java, and Rust, and aligned `synurang-call`, `pkg/call`, and host adapters (including `Synurang.Call.Grpc` and `ModuleChannel`) with the shared IPC contract.
+*   **Cross-language IPC tests & CI**: Added per-language IPC test suites and the cross-language E2E matrix (`test/ipc/run_e2e.sh`), along with Linux, macOS Darwin, and Windows Named Pipe SIPC v1 CI jobs in `.github/workflows/build.yml`.
+
 ## 0.8.1
 
 *   **Automated CI/CD & release verification**: Added GitHub Actions workflows (`.github/workflows/build.yml`) and release tooling (`scripts/release.py`) covering cross-platform `protoc-gen-synurang-ffi` binaries, multi-language test matrices, Android AAR / Desktop JAR and Python sdist/wheel verification, `SHA256SUMS` manifests, rolling `nightly` pre-releases, and draft/stable GitHub Release staging with opt-in Maven Central, PyPI (OIDC), and pub.dev (OIDC) publishing.
