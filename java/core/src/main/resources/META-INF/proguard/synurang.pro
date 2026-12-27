@@ -1,20 +1,17 @@
-# Keep JNI native methods
+# Keep JNI native methods and classes referenced by native code
 -keep class io.github.ivere27.synurang.ModuleJni { *; }
 -keep class io.github.ivere27.synurang.ModuleJni$Read { *; }
--keepclassmembers class io.github.ivere27.synurang.SynurangJni {
+-keep class io.github.ivere27.synurang.SynurangJni {
     native <methods>;
 }
+-keep class io.github.ivere27.synurang.FfiError {
+    public <init>(java.lang.String);
+    public static io.github.ivere27.synurang.FfiError fromPayload(byte[]);
+}
+-keepclassmembers class io.github.ivere27.synurang.ModuleHost {
+    private void wakeup();
+}
 
-# Keep classes accessed via reflection in ProcessHost.createOkHttpChannel()
--keep class io.grpc.okhttp.OkHttpChannelBuilder {
-    public static *** forTarget(...);
-    public *** socketFactory(...);
-    public *** build();
-}
--keep class io.grpc.InsecureChannelCredentials {
-    public static *** create();
-}
--keep class io.grpc.ChannelCredentials { *; }
--dontwarn io.grpc.okhttp.OkHttpChannelBuilder
--dontwarn io.grpc.InsecureChannelCredentials
--dontwarn io.grpc.ChannelCredentials
+# Reflective Java 16+ UDS and optional java.nio.file usage (Android API < 26)
+-dontwarn java.net.UnixDomainSocketAddress
+-dontwarn java.nio.file.**

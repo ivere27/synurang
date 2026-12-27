@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"sync"
 
 	"github.com/ivere27/synurang/pkg/call"
@@ -19,10 +20,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Conn borrows a module. The caller owns the module's lifetime.
-type Conn struct{ module *call.Module }
+// Conn borrows a Transport (*call.Module or *ipc.Client). The caller owns its lifetime.
+type Conn struct{ transport call.Transport }
 
-func New(module *call.Module) *Conn { return &Conn{module: module} }
+func New(transport call.Transport) *Conn { return &Conn{transport: transport} }
 
 var _ grpc.ClientConnInterface = (*Conn)(nil)
 
@@ -34,15 +35,53 @@ type options struct {
 	maxRecv  int
 }
 
-func parseOptions(ctx context.Context, supplied []grpc.CallOption) (options, error) {
+func (c *Conn) supportsMetadata() bool {
+	mt, ok := c.transport.(call.MetadataTransport)
+	return ok && mt.SupportsMetadata()
+}
+
+func attachOutgoingMetadata(ctx context.Context) context.Context {
+	md, ok := metadata.FromOutgoingContext(ctx)
+	if !ok || len(md) == 0 {
+		return ctx
+	}
+	out := make(call.Metadata, 0, len(md))
+	for k, vals := range md {
+		for _, v := range vals {
+			out = append(out, call.MetadataEntry{Key: k, Value: []byte(v)})
+		}
+	}
+	return call.WithOutgoingMetadata(ctx, out)
+}
+
+func mergeCallTrailers(dst metadata.MD, s call.Stream) metadata.MD {
+	tp, ok := s.(call.TrailerProvider)
+	if !ok {
+		return dst
+	}
+	for _, entry := range tp.Trailers() {
+		if strings.EqualFold(entry.Key, "synurang-error-bin") && len(dst.Get("synurang-error-bin")) > 0 {
+			continue
+		}
+		dst.Append(entry.Key, string(entry.Value))
+	}
+	return dst
+}
+
+func parseOptions(ctx context.Context, supplied []grpc.CallOption, supportsMeta bool) (options, error) {
 	result := options{maxSend: math.MaxInt32, maxRecv: 4 << 20}
 	var unsupported error
-	if md, ok := metadata.FromOutgoingContext(ctx); ok && len(md) != 0 {
-		unsupported = status.Error(codes.Unimplemented, "Module ABI does not carry request metadata")
+	if !supportsMeta {
+		if md, ok := metadata.FromOutgoingContext(ctx); ok && len(md) != 0 {
+			unsupported = status.Error(codes.Unimplemented, "Module ABI does not carry request metadata")
+		}
 	}
 	for _, option := range supplied {
+		if option == nil {
+			continue
+		}
 		switch value := option.(type) {
-		case grpc.StaticMethodCallOption, grpc.FailFastCallOption:
+		case grpc.EmptyCallOption, *grpc.EmptyCallOption, grpc.StaticMethodCallOption, grpc.FailFastCallOption:
 			// The module is already loaded; there is no network ready state.
 		case grpc.HeaderCallOption:
 			if value.HeaderAddr != nil {
@@ -133,7 +172,7 @@ func (o options) complete(err error, trailers metadata.MD) {
 }
 
 func encode(value any, limit int) ([]byte, error) {
-	message, ok := value.(proto.Message)
+	message, ok := asProtoV2(value)
 	if !ok {
 		return nil, status.Error(codes.Internal, "Request must implement proto.Message")
 	}
@@ -151,7 +190,7 @@ func decode(data []byte, value any, limit int) error {
 	if len(data) > limit {
 		return status.Error(codes.ResourceExhausted, "Response exceeds message size limit")
 	}
-	message, ok := value.(proto.Message)
+	message, ok := asProtoV2(value)
 	if !ok {
 		return status.Error(codes.Internal, "Response must implement proto.Message")
 	}
@@ -162,9 +201,20 @@ func decode(data []byte, value any, limit int) error {
 }
 
 func (c *Conn) Invoke(ctx context.Context, method string, request, response any, supplied ...grpc.CallOption) (err error) {
-	settings, err := parseOptions(ctx, supplied)
+	supportsMeta := c.supportsMetadata()
+	settings, err := parseOptions(ctx, supplied, supportsMeta)
 	var rawError error
-	defer func() { settings.complete(err, errorTrailers(rawError)) }()
+	var extraTrailers metadata.MD
+	defer func() {
+		t := errorTrailers(rawError)
+		for k, vals := range extraTrailers {
+			if strings.EqualFold(k, "synurang-error-bin") && len(t.Get("synurang-error-bin")) > 0 {
+				continue
+			}
+			t.Append(k, vals...)
+		}
+		settings.complete(err, t)
+	}()
 	if err != nil {
 		rawError = err
 		return err
@@ -174,7 +224,46 @@ func (c *Conn) Invoke(ctx context.Context, method string, request, response any,
 		rawError = err
 		return err
 	}
-	data, rawError = c.module.Unary(ctx, method, data)
+	if supportsMeta {
+		ctx = attachOutgoingMetadata(ctx)
+	}
+	if supportsMeta && len(settings.trailers) > 0 {
+		stream, openErr := c.transport.OpenStream(ctx, call.Method{Path: method})
+		if openErr != nil {
+			rawError = openErr
+			return rpcError(rawError)
+		}
+		defer stream.Close()
+		if sendErr := stream.Send(data); sendErr != nil && !errors.Is(sendErr, io.EOF) {
+			rawError = sendErr
+			extraTrailers = mergeCallTrailers(metadata.MD{}, stream)
+			return rpcError(rawError)
+		}
+		if hcErr := stream.HalfClose(); hcErr != nil && !errors.Is(hcErr, io.EOF) {
+			rawError = hcErr
+			extraTrailers = mergeCallTrailers(metadata.MD{}, stream)
+			return rpcError(rawError)
+		}
+		reply, recvErr := stream.Recv()
+		if recvErr != nil {
+			rawError = recvErr
+			extraTrailers = mergeCallTrailers(metadata.MD{}, stream)
+			return rpcError(rawError)
+		}
+		if _, eofErr := stream.Recv(); !errors.Is(eofErr, io.EOF) {
+			if eofErr == nil {
+				eofErr = &call.Error{Code: 13, Message: "Multiple unary responses"}
+			}
+			rawError = eofErr
+			extraTrailers = mergeCallTrailers(metadata.MD{}, stream)
+			return rpcError(rawError)
+		}
+		extraTrailers = mergeCallTrailers(metadata.MD{}, stream)
+		err = decode(reply, response, settings.maxRecv)
+		rawError = err
+		return err
+	}
+	data, rawError = c.transport.Unary(ctx, method, data)
 	if rawError != nil {
 		return rpcError(rawError)
 	}
@@ -184,7 +273,8 @@ func (c *Conn) Invoke(ctx context.Context, method string, request, response any,
 }
 
 func (c *Conn) NewStream(ctx context.Context, descriptor *grpc.StreamDesc, method string, supplied ...grpc.CallOption) (grpc.ClientStream, error) {
-	settings, err := parseOptions(ctx, supplied)
+	supportsMeta := c.supportsMetadata()
+	settings, err := parseOptions(ctx, supplied, supportsMeta)
 	if err != nil {
 		settings.complete(err, errorTrailers(err))
 		return nil, err
@@ -194,8 +284,11 @@ func (c *Conn) NewStream(ctx context.Context, descriptor *grpc.StreamDesc, metho
 		settings.complete(err, errorTrailers(err))
 		return nil, err
 	}
+	if supportsMeta {
+		ctx = attachOutgoingMetadata(ctx)
+	}
 	child, cancel := context.WithCancel(ctx)
-	native, err := c.module.Open(child, call.Method{Path: method, RequestStream: descriptor.ClientStreams, ResponseStream: descriptor.ServerStreams})
+	native, err := c.transport.OpenStream(child, call.Method{Path: method, RequestStream: descriptor.ClientStreams, ResponseStream: descriptor.ServerStreams})
 	if err != nil {
 		cancel()
 		converted := rpcError(err)
@@ -203,7 +296,7 @@ func (c *Conn) NewStream(ctx context.Context, descriptor *grpc.StreamDesc, metho
 		return nil, converted
 	}
 	stream := &clientStream{call: native, ctx: child, cancel: cancel, options: settings,
-		responseStream: descriptor.ServerStreams, done: make(chan struct{})}
+		responseStream: descriptor.ServerStreams, done: make(chan struct{}), completed: make(chan struct{})}
 	go func() {
 		select {
 		case <-child.Done():
@@ -215,7 +308,7 @@ func (c *Conn) NewStream(ctx context.Context, descriptor *grpc.StreamDesc, metho
 }
 
 type clientStream struct {
-	call           *call.Call
+	call           call.Stream
 	ctx            context.Context
 	cancel         context.CancelFunc
 	options        options
@@ -224,6 +317,7 @@ type clientStream struct {
 	sendMu         sync.Mutex
 	recvMu         sync.Mutex
 	done           chan struct{}
+	completed      chan struct{}
 	finished       bool
 	err            error
 	trailers       metadata.MD
@@ -250,14 +344,16 @@ func (s *clientStream) finish(rawError error) {
 	s.mu.Lock()
 	if s.finished {
 		s.mu.Unlock()
+		<-s.completed
 		return
 	}
 	s.finished = true
 	s.err = rpcError(rawError)
-	s.trailers = errorTrailers(rawError)
+	s.trailers = mergeCallTrailers(errorTrailers(rawError), s.call)
 	err, trailers := s.err, s.trailers.Copy()
 	close(s.done)
 	s.mu.Unlock()
+	defer close(s.completed)
 	s.call.Close()
 	s.cancel()
 	s.options.complete(err, trailers)
@@ -267,6 +363,7 @@ func (s *clientStream) SendMsg(request any) error {
 	s.sendMu.Lock()
 	if finished, _ := s.terminal(); finished {
 		s.sendMu.Unlock()
+		<-s.completed
 		return io.EOF
 	}
 	data, err := encode(request, s.options.maxSend)
@@ -290,6 +387,7 @@ func (s *clientStream) CloseSend() error {
 	s.sendMu.Lock()
 	if finished, err := s.terminal(); finished {
 		s.sendMu.Unlock()
+		<-s.completed
 		return err
 	}
 	err := s.call.HalfClose()
@@ -307,6 +405,7 @@ func (s *clientStream) RecvMsg(response any) error {
 	s.recvMu.Lock()
 	if finished, err := s.terminal(); finished {
 		s.recvMu.Unlock()
+		<-s.completed
 		if err != nil {
 			return err
 		}
@@ -338,4 +437,4 @@ func (s *clientStream) RecvMsg(response any) error {
 	return err
 }
 
-func (c *Conn) String() string { return fmt.Sprintf("synurang module %p", c.module) }
+func (c *Conn) String() string { return fmt.Sprintf("synurang transport %p", c.transport) }

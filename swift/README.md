@@ -65,3 +65,19 @@ symbols resolved with `dlsym` must be exported with `-Wl,--export-dynamic`.
 The new native host and generated clients are tested on Linux with Swift 6.1.2.
 The source package uses Swift tools version 5.9. Apple and Windows native targets
 share the loader abstraction, but require their own platform builds and tests.
+
+## Lightweight Stream & IPC (`SIPC` v1)
+
+`IpcClient` and `IpcServer` run on dedicated I/O threads with `poll()` wakeup
+pipes so Swift's cooperative thread pool is never blocked. Supports `unix://`,
+`tcp://`, and Unix `socketpair` `spawn` (`fd:3`); rejects `pipe://` with code `12`:
+
+```swift
+let proc = try await IpcClient.spawn("./child-process")
+// Or: let host = try await IpcClient.connect("unix:///tmp/calls.sock")
+let client = CallsClient(transport: proc.client)
+let reply = try await client.unary(request)
+await proc.close()
+```
+
+See [IPC-RUNTIME.md](../IPC-RUNTIME.md) for the wire spec and migration guide.

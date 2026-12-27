@@ -65,7 +65,7 @@ CODEGEN_TARGETS ?= x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-p
 CODEGEN_GITHUB_REPO ?= ivere27/synurang
 CODEGEN_DIST_DIR ?= $(CURRENT_DIR)/dist/codegen
 
-.PHONY: all proto shared_linux shared_android shared_plugin clean test test_go test_dart test_cpp test_rust test_csharp test_csharp_gen test_csharp_ffi test_swift test_swift_gen test_python test_python_gen test_python_grpc test_host_python test_codegen test_c_lite_gen test_c_ffi_gen test_c_runtime test_lite_codegen_edges test_ffi_csharp test_ffi_python test_plugin test_plugin_race run ffigen benchmark build_server build_plugin build_plugin_host build_jni build_java build_csharp test_host_java test_host_csharp test_host_swift run_android_java build_process_go_android test_ffi test_ffi_go test_ffi_cpp test_ffi_rust test_ffi_java test_ffi_dart test_bruteforce_go test_bruteforce_process_go test_bruteforce_plugin test_bruteforce_plugin_go test_bruteforce_cpp test_bruteforce_plugin_cpp test_bruteforce_rust test_bruteforce_plugin_rust build_brute_all test_bruteforce_process_cpp test_bruteforce_process_rust test_bruteforce_dart test_bruteforce_hybrid_dart test_bruteforce_java test_bruteforce_hybrid_java test_bruteforce_csharp test_bruteforce_hybrid_csharp test_bruteforce_swift test_bruteforce_hybrid_swift build_host_csharp_brute build_process_tcp_child test_bruteforce download_grpc_jars test_native_wasm_gen test_typescript_gen test_typescript_grpc_plugin docker_android_aar_image docker_android_aar docker_android_aar_debug publish_maven publish_maven_release docker_desktop_jar_image docker_desktop_jar docker_codegen_image docker_codegen publish_github publish_github_codegen check_versions test_release
+.PHONY: all proto shared_linux shared_android shared_plugin clean test test_go test_dart test_cpp test_rust test_csharp test_csharp_gen test_csharp_ffi test_swift test_swift_gen test_python test_python_gen test_python_grpc test_host_python test_codegen test_c_lite_gen test_c_ffi_gen test_c_runtime test_lite_codegen_edges test_ffi_csharp test_ffi_python test_plugin test_plugin_race test_call_runtime test_call_all test_ipc run ffigen benchmark build_server build_plugin build_plugin_host build_jni build_java build_csharp test_host_java test_host_csharp test_host_swift run_android_java build_process_go_android test_ffi test_ffi_go test_ffi_cpp test_ffi_rust test_ffi_java test_ffi_dart test_bruteforce_plugin test_bruteforce_plugin_go test_bruteforce_cpp test_bruteforce_plugin_cpp test_bruteforce_rust test_bruteforce_plugin_rust build_brute_all test_bruteforce_dart test_bruteforce_hybrid_dart test_bruteforce_java test_bruteforce_hybrid_java test_bruteforce_csharp test_bruteforce_hybrid_csharp test_bruteforce_swift test_bruteforce_hybrid_swift build_host_csharp_brute build_process_tcp_child test_bruteforce download_grpc_jars test_native_wasm_gen test_typescript_gen test_typescript_grpc_plugin docker_android_aar_image docker_android_aar docker_android_aar_debug publish_maven publish_maven_release docker_desktop_jar_image docker_desktop_jar docker_codegen_image docker_codegen publish_github publish_github_codegen check_versions test_release
 
 # =============================================================================
 # Default Target
@@ -393,12 +393,26 @@ test: test_go test_dart test_cpp test_c_lite_gen test_c_ffi_gen test_c_runtime t
 	@echo "All tests complete."
 
 # Dependency-free C protobuf-lite generation tests
-.PHONY: test_call_runtime test_call_all test_shared_memory test_shared_memory_queue
+.PHONY: test_call_runtime test_call_all test_ipc test_shared_memory test_shared_memory_queue
 test_call_runtime:
 	bash test/test_call_runtime.sh
 
 test_call_all:
 	SYNURANG_CALL_HOSTS=1 bash test/test_call_runtime.sh
+
+test_ipc:
+	cargo test --manifest-path crates/synurang-call/Cargo.toml
+	cargo test --manifest-path crates/synurang-host/Cargo.toml
+	go test -race ./pkg/module ./pkg/call ./pkg/ipc ./pkg/callgrpc
+	npm run --prefix typescript build
+	node test/typescript/ipc_test.mjs
+	python3 -m unittest discover -s test/python -p 'test_ipc.py' -v
+	dotnet run --project test/csharp/IpcTests/Synurang.Call.IpcTests.csproj
+	dart test test/dart/ipc_test.dart
+	bash test/java/run_ipc_test.sh
+	bash test/cpp/run_ipc_test.sh
+	if command -v swift >/dev/null 2>&1; then swift test --package-path swift --filter IpcTests; fi
+	bash test/ipc/run_e2e.sh
 
 test_shared_memory:
 	bash example/shared_memory/run.sh
@@ -644,30 +658,15 @@ BRUTE_ENV := SYNURANG_BRUTE=1 \
 	SYNURANG_BRUTE_MAX_FD_DELTA=$(BRUTE_MAX_FD_DELTA) \
 	SYNURANG_BRUTE_MAX_RSS_MB_DELTA=$(BRUTE_MAX_RSS_MB_DELTA)
 
-test_bruteforce_process_go: build_process_all
-	@echo "Running Go process brute-force stress test (Go/C++/Rust children)..."
-	@echo "[Go Host -> Go Child]"
-	$(BRUTE_ENV) go test -v ./pkg/synurang -run TestProcessRandomBruteforce -count=1 -timeout 12m
-	@echo "[Go Host -> C++ Child]"
-	$(BRUTE_ENV) SYNURANG_BRUTE_CHILD_BIN=$(CURRENT_DIR)/bin/process_child_cpp \
-		go test -v ./pkg/synurang -run TestProcessRandomBruteforce -count=1 -timeout 12m
-	@echo "[Go Host -> Rust Child]"
-	$(BRUTE_ENV) SYNURANG_BRUTE_CHILD_BIN=$(CURRENT_DIR)/bin/process_child_rust \
-		go test -v ./pkg/synurang -run TestProcessRandomBruteforce -count=1 -timeout 12m
-	@echo "Go process brute-force stress test complete."
-
-test_bruteforce_go: test_bruteforce_process_go
-
 # Build all brute-force hosts
-build_brute_all: build_plugin_all build_process_all build_host_java_brute build_host_csharp_brute build_garbage_child
-	@echo "Building C++ brute-force hosts..."
+build_brute_all: build_plugin_all build_process_all build_host_java_brute build_host_csharp_brute
+	@echo "Building C++ brute-force host..."
 	@mkdir -p test/host/cpp/build
-	cd test/host/cpp/build && cmake .. -DENABLE_PROCESS_BRUTE=ON && make -j4 brute_cpp_host brute_cpp_process_host
-	@echo "Building Rust brute-force hosts..."
-	cd test/host/rust && cargo build --release --bin brute-rust-host --bin brute-process-rust-host
+	cd test/host/cpp/build && cmake .. && make -j4 brute_cpp_host
+	@echo "Building Rust brute-force host..."
+	cd test/host/rust && cargo build --release --bin brute-rust-host
 	@mkdir -p bin
 	install target/release/brute-rust-host bin/brute_rust_host
-	install target/release/brute-process-rust-host bin/brute_rust_process_host
 	@echo "Brute-force build complete."
 
 # Build garbage child fuzzer
@@ -689,16 +688,6 @@ test_bruteforce_plugin_rust: build_brute_all
 
 test_bruteforce_rust: test_bruteforce_plugin_rust
 
-# Run C++ process host brute-force against Go/C++/Rust process children
-test_bruteforce_process_cpp: build_brute_all
-	@echo "Running C++ process host brute-force..."
-	$(BRUTE_ENV) ./bin/brute_cpp_process_host
-
-# Run Rust process host brute-force against Go/C++/Rust process children
-test_bruteforce_process_rust: build_brute_all
-	@echo "Running Rust process host brute-force..."
-	$(BRUTE_ENV) SYNURANG_BRUTE_INCLUDE_CPP_CHILD=1 ./bin/brute_rust_process_host
-
 # Run Go plugin brute-force (all 3 plugin languages + reload-under-load)
 test_bruteforce_plugin_go: build_plugin_all
 	@echo "Running Go plugin brute-force tests..."
@@ -711,7 +700,7 @@ test_bruteforce_plugin: test_bruteforce_plugin_go
 BRUTE_MODE ?= all
 
 # Run Dart host brute-force (supports BRUTE_MODE=all|ffi)
-test_bruteforce_hybrid_dart: build_plugin_all $(if $(filter all,$(BRUTE_MODE)),build_process_tcp_child)
+test_bruteforce_hybrid_dart: build_plugin_all $(if $(filter all,$(BRUTE_MODE)),build_process_example)
 	@echo "Running Dart hybrid brute-force (mode: $(BRUTE_MODE))..."
 	$(BRUTE_ENV) SYNURANG_BRUTE_MODE=$(BRUTE_MODE) \
 		LD_LIBRARY_PATH=$(CURRENT_DIR)/src:$(CURRENT_DIR)/example/linux/lib:${LD_LIBRARY_PATH} \
@@ -720,7 +709,7 @@ test_bruteforce_hybrid_dart: build_plugin_all $(if $(filter all,$(BRUTE_MODE)),b
 test_bruteforce_dart: test_bruteforce_hybrid_dart
 
 # Run Java host brute-force (supports BRUTE_MODE=all|ffi)
-test_bruteforce_hybrid_java: build_plugin_all build_host_java_brute $(if $(filter all,$(BRUTE_MODE)),build_process_tcp_child)
+test_bruteforce_hybrid_java: build_plugin_all build_host_java_brute $(if $(filter all,$(BRUTE_MODE)),build_process_example)
 	@echo "Running Java hybrid brute-force (mode: $(BRUTE_MODE))..."
 	$(BRUTE_ENV) SYNURANG_BRUTE_MODE=$(BRUTE_MODE) \
 		java -Djava.library.path=java/core/src/main/c/build \
@@ -737,7 +726,7 @@ build_host_csharp_brute: build_csharp
 
 # Run C# host brute-force (supports BRUTE_MODE=all|ffi)
 # .NET runtime thread pool/epoll uses more FDs than native runtimes; override threshold.
-test_bruteforce_hybrid_csharp: build_plugin_all build_host_csharp_brute $(if $(filter all,$(BRUTE_MODE)),build_process_tcp_child)
+test_bruteforce_hybrid_csharp: build_plugin_all build_host_csharp_brute $(if $(filter all,$(BRUTE_MODE)),build_process_example)
 	@echo "Running C# hybrid brute-force (mode: $(BRUTE_MODE))..."
 	$(BRUTE_ENV) SYNURANG_BRUTE_MAX_FD_DELTA=128 SYNURANG_BRUTE_MODE=$(BRUTE_MODE) \
 		dotnet run --project test/host/csharp-brute/ --no-build
@@ -816,14 +805,11 @@ test_release:
 test_bruteforce_swift: test_bruteforce_hybrid_swift
 
 # Run all brute-force tests (all modes × all languages)
-.PHONY: test_bruteforce test_bruteforce_process_go test_bruteforce_process_cpp test_bruteforce_process_rust \
+.PHONY: test_bruteforce \
         test_bruteforce_plugin_go test_bruteforce_plugin_cpp test_bruteforce_plugin_rust \
         test_bruteforce_hybrid_dart test_bruteforce_hybrid_java test_bruteforce_hybrid_csharp \
         test_bruteforce_hybrid_swift test_bruteforce_swift test_host_swift
 test_bruteforce:
-	@$(MAKE) test_bruteforce_process_go
-	@$(MAKE) test_bruteforce_process_cpp
-	@$(MAKE) test_bruteforce_process_rust
 	@$(MAKE) test_bruteforce_plugin_go
 	@$(MAKE) test_bruteforce_plugin_cpp
 	@$(MAKE) test_bruteforce_plugin_rust
@@ -913,13 +899,16 @@ build_process_tcp_child:
 	@echo "Built: bin/process_child_tcp"
 
 # Run multi-language process mode example
-run_process_multilang: build_process_example build_process_rust
+run_process_multilang: build_process_all
 	@echo "Running multi-language process mode example..."
 	@echo "[Go Parent -> Go Child]"
 	./bin/process_parent --child=./bin/process_child
 
 	@echo "\n[Go Parent -> Rust Child]"
 	./bin/process_parent --child=./bin/process_child_rust
+
+	@echo "\n[Go Parent -> C++ Child]"
+	./bin/process_parent --child=./bin/process_child_cpp
 
 # =============================================================================
 # Plugin Mode (FFI Shared Library) Examples
@@ -1007,19 +996,19 @@ test_host_rust: build_plugin_all
 	cp target/release/test-rust-host bin/test_rust_host
 	./bin/test_rust_host
 
-# Java host loading plugins
-test_host_java: build_plugin_all build_java
+# Java host loading plugins (+ SIPC child process)
+test_host_java: build_plugin_all build_process_example build_java
 	@echo "Testing Java host..."
 	@mkdir -p test/host/java/build
 	javac -cp '$(JAVA_JAR):java/libs/*' -d test/host/java/build test/host/java/JavaHostTest.java
 	java -Djava.library.path=java/core/src/main/c/build -cp '$(JAVA_JAR):java/libs/*:test/host/java/build' JavaHostTest
 
-# C# host loading plugins
+# C# host loading plugins (+ SIPC child process)
 build_csharp:
 	@echo "Building C# host library..."
 	dotnet build csharp/Synurang/
 
-test_host_csharp: build_plugin_all build_csharp
+test_host_csharp: build_plugin_all build_process_example build_csharp
 	@echo "Testing C# host..."
 	dotnet build test/host/csharp/
 	dotnet run --project test/host/csharp/
@@ -1226,6 +1215,9 @@ help:
 	@echo ""
 	@echo "Test Targets:"
 	@echo "  test              - Run all tests (Go + Dart + C/C++ + Rust + Python + Native/WASM + C# + Swift + Plugin)"
+	@echo "  test_call_runtime - Run 2nd-gen call runtime conformance tests (Native + WASM)"
+	@echo "  test_call_all     - Run 2nd-gen call runtime + all host bindings"
+	@echo "  test_ipc          - Run all 9-language SIPC v1 unit tests + cross-language E2E matrix"
 	@echo "  test_codegen      - Run the canonical Rust generator regression matrix"
 	@echo "  test_c_lite_gen   - Run dependency-free C protobuf-lite generation checks"
 	@echo "  test_c_ffi_gen    - Run complete C binding and generated streaming checks"
@@ -1246,15 +1238,12 @@ help:
 	@echo "  test_csharp       - Run C# tests (gen + FFI API)"
 	@echo "  test_swift        - Run Swift tests (gen + Docker FFI host)"
 	@echo "  test_swift_gen    - Run Swift codegen checks"
-	@echo "  test_bruteforce_process_go   - Go host managing Go/C++/Rust children"
-	@echo "  test_bruteforce_process_cpp  - C++ host managing Go/C++/Rust children"
-	@echo "  test_bruteforce_process_rust - Rust host managing Go/C++/Rust children"
 	@echo "  test_bruteforce_plugin_go    - Go host loading Go/C++/Rust .so plugins"
 	@echo "  test_bruteforce_plugin_cpp   - C++ app loading Synurang library"
 	@echo "  test_bruteforce_plugin_rust  - Rust app loading Synurang library"
-	@echo "  test_bruteforce_dart         - Dart hybrid test (Plugin + TCP Process)"
-	@echo "  test_bruteforce_java         - Java hybrid test (Plugin + TCP Process)"
-	@echo "  test_bruteforce_csharp       - C# hybrid test (Plugin + TCP Process)"
+	@echo "  test_bruteforce_dart         - Dart hybrid test (Plugin + SIPC Process)"
+	@echo "  test_bruteforce_java         - Java hybrid test (Plugin + SIPC Process)"
+	@echo "  test_bruteforce_csharp       - C# hybrid test (Plugin + SIPC Process)"
 	@echo "  test_bruteforce_swift        - Swift FFI brute-force (Docker, plugin only)"
 	@echo "  test_bruteforce              - Run all brute-force tests above"
 	@echo ""
@@ -1275,7 +1264,7 @@ help:
 	@echo ""
 	@echo "Process Mode:"
 	@echo "  build_process_all     - Build all process mode binaries"
-	@echo "  build_process_tcp_child - Build TCP process child (Dart/Java process tests)"
+	@echo "  build_process_tcp_child - Build TCP gRPC reference server (TypeScript grpc_plugin_e2e)"
 	@echo "  run_process_example   - Run Go parent + Go child"
 	@echo "  run_process_multilang - Run Go parent with Go/Rust children"
 	@echo ""
@@ -1291,7 +1280,6 @@ help:
 	@echo "Examples:"
 	@echo "  make test                    # Run all tests"
 	@echo "  make test_bruteforce         # Run all stress tests (multi-hour)"
-	@echo "  make test_bruteforce_process_go # 10m randomized stress/leak check"
 	@echo "  make test_plugin_all         # Test Go/C++/Rust plugins × all hosts"
 	@echo "  make test_host_all           # Test all host combinations (Go,C++,Rust,Java,C#)"
 	@echo "  make test_host_csharp        # C# host test"

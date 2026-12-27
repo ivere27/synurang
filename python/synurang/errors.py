@@ -41,6 +41,7 @@ class FfiError(RuntimeError):
         code = 0
         grpc_code = 0
         message: str | None = None
+        parsed_any = False
 
         while index < len(data):
             tag, index, ok = _read_varint(data, index)
@@ -54,6 +55,7 @@ class FfiError(RuntimeError):
                 if not ok:
                     break
                 code = _as_int32(value)
+                parsed_any = True
             elif field_number == 2 and wire_type == 2:
                 length, index, ok = _read_varint(data, index)
                 if not ok or length > len(data) - index:
@@ -61,26 +63,28 @@ class FfiError(RuntimeError):
                 end = index + length
                 message = data[index:end].decode("utf-8", errors="replace")
                 index = end
+                parsed_any = True
             elif field_number == 3 and wire_type == 0:
                 value, index, ok = _read_varint(data, index)
                 if not ok:
                     break
                 grpc_code = _as_int32(value)
+                parsed_any = True
             else:
                 index, ok = _skip_field(data, index, wire_type)
                 if not ok:
                     break
 
         if message is None:
-            message = data.decode("utf-8", errors="replace")
+            message = "" if parsed_any else data.decode("utf-8", errors="replace")
         return cls(message, code=code, grpc_code=grpc_code, payload=data)
 
 
 class PluginClosedError(FfiError):
     """Raised when an operation is attempted on a closed host or stream."""
 
-    def __init__(self, message: str = "plugin is closed") -> None:
-        super().__init__(message)
+    def __init__(self, message: str = "plugin is closed", *, grpc_code: int = 2) -> None:
+        super().__init__(message, grpc_code=grpc_code)
 
 
 def _read_varint(data: bytes, index: int) -> tuple[int, int, bool]:

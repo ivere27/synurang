@@ -8,3 +8,5 @@ export 'src/module/native_stub.dart'
     if (dart.library.ffi) 'src/module/native.dart';
 export 'src/module/web_stub.dart'
     if (dart.library.js_interop) 'src/module/web.dart';
+export 'src/module/ipc_stub.dart'
+    if (dart.library.io) 'src/module/ipc.dart';

@@ -8,22 +8,27 @@ import io.grpc.Status;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 
 /** One buffered response allows observing EOF without consuming a demand permit. */
 final class ModuleClientCall<Request, Response> extends ClientCall<Request, Response> {
-    private final ModuleHost host;
+    private final CallTransport host;
     private final MethodDescriptor<Request, Response> method;
     private final CallOptions options;
     private final SerialExecutor callbacks;
     private Listener<Response> listener;
-    private ModuleCall call;
+    private CallHandle call;
     private CompletableFuture<Void> writes = CompletableFuture.completedFuture(null);
     private long demand;
     private int pendingWrites;
@@ -31,7 +36,7 @@ final class ModuleClientCall<Request, Response> extends ClientCall<Request, Resp
     private byte[] buffered;
     private Status earlyCancellation;
 
-    ModuleClientCall(ModuleHost host, MethodDescriptor<Request, Response> method, CallOptions options) {
+    ModuleClientCall(CallTransport host, MethodDescriptor<Request, Response> method, CallOptions options) {
         this.host = host; this.method = method; this.options = options;
         callbacks = new SerialExecutor(options.getExecutor() != null ? options.getExecutor() : ForkJoinPool.commonPool());
     }
@@ -45,9 +50,13 @@ final class ModuleClientCall<Request, Response> extends ClientCall<Request, Resp
             finish(Status.UNIMPLEMENTED.withDescription("Module calls do not use network credentials"), null);
             return;
         }
-        if (!headers.keys().isEmpty()) {
-            finish(Status.UNIMPLEMENTED.withDescription("Module ABI does not carry request metadata"), null);
-            return;
+        List<IpcMetadataEntry> requestMetadata = Collections.emptyList();
+        if (headers != null && !headers.keys().isEmpty()) {
+            if (!host.supportsMetadata()) {
+                finish(Status.UNIMPLEMENTED.withDescription("Module ABI does not carry request metadata"), null);
+                return;
+            }
+            requestMetadata = toIpcMetadata(headers);
         }
         MethodDescriptor.MethodType kind = method.getType();
         boolean requestStream = kind == MethodDescriptor.MethodType.CLIENT_STREAMING || kind == MethodDescriptor.MethodType.BIDI_STREAMING;
@@ -55,10 +64,15 @@ final class ModuleClientCall<Request, Response> extends ClientCall<Request, Resp
         Duration timeout = options.getDeadline() == null ? null
             : Duration.ofNanos(Math.max(0, options.getDeadline().timeRemaining(TimeUnit.NANOSECONDS)));
         try {
-            call = host.open("/" + method.getFullMethodName(), requestStream, responseStream, timeout);
-            call.status().whenComplete((ignored, error) -> { if (error != null) fail(error); });
-            callbacks.execute(() -> listener.onHeaders(new Metadata()));
+            call = host.open("/" + method.getFullMethodName(), requestStream, responseStream, timeout, requestMetadata);
+            callbacks.execute(() -> {
+                synchronized (ModuleClientCall.this) {
+                    if (closed) return;
+                }
+                listener.onHeaders(new Metadata());
+            });
             callbacks.execute(() -> { if (isReady()) listener.onReady(); });
+            call.status().whenComplete((ignored, error) -> { if (error != null) fail(error); });
             read();
         } catch (Throwable error) { fail(error); }
     }
@@ -155,11 +169,78 @@ final class ModuleClientCall<Request, Response> extends ClientCall<Request, Resp
         if (closed) return;
         closed = true;
         buffered = null;
-        if (call != null) call.close();
         Metadata trailers = new Metadata();
+        if (host.supportsMetadata() && call != null) {
+            copyTrailers(call.trailers(), trailers);
+        }
+        if (call != null) call.close();
         if (payload != null && payload.length != 0)
             trailers.put(Metadata.Key.of("synurang-error-bin", Metadata.BINARY_BYTE_MARSHALLER), payload);
         callbacks.execute(() -> listener.onClose(status, trailers));
+    }
+
+    private static List<IpcMetadataEntry> toIpcMetadata(Metadata headers) {
+        List<IpcMetadataEntry> entries = new ArrayList<>();
+        for (String key : headers.keys()) {
+            if (key.endsWith(Metadata.BINARY_HEADER_SUFFIX)) {
+                Metadata.Key<byte[]> binKey = Metadata.Key.of(key, Metadata.BINARY_BYTE_MARSHALLER);
+                Iterable<byte[]> values = headers.getAll(binKey);
+                if (values != null) {
+                    for (byte[] value : values) {
+                        if (value != null) entries.add(new IpcMetadataEntry(key, value));
+                    }
+                }
+            } else {
+                Metadata.Key<String> asciiKey = Metadata.Key.of(key, Metadata.ASCII_STRING_MARSHALLER);
+                Iterable<String> values = headers.getAll(asciiKey);
+                if (values != null) {
+                    for (String value : values) {
+                        if (value != null) entries.add(IpcMetadataEntry.of(key, value));
+                    }
+                }
+            }
+        }
+        return entries;
+    }
+
+    private static void copyTrailers(List<IpcMetadataEntry> source, Metadata target) {
+        if (source == null || source.isEmpty()) return;
+        for (IpcMetadataEntry entry : source) {
+            if (entry == null) continue;
+            String key = entry.getKey();
+            if (!isValidHeaderKey(key)) continue;
+            byte[] value = entry.getValue();
+            try {
+                if (key.endsWith(Metadata.BINARY_HEADER_SUFFIX)) {
+                    if (key.length() <= Metadata.BINARY_HEADER_SUFFIX.length()) continue;
+                    target.put(Metadata.Key.of(key, Metadata.BINARY_BYTE_MARSHALLER), value);
+                } else if (isValidAsciiValue(value)) {
+                    target.put(Metadata.Key.of(key, Metadata.ASCII_STRING_MARSHALLER),
+                        new String(value, StandardCharsets.US_ASCII));
+                }
+            } catch (IllegalArgumentException ignored) {
+                // Ignore trailers rejected by gRPC Metadata validation so onClose is never stranded.
+            }
+        }
+    }
+
+    private static boolean isValidHeaderKey(String key) {
+        if (key == null || key.isEmpty()) return false;
+        for (int i = 0; i < key.length(); i++) {
+            char c = key.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                || c == '-' || c == '_' || c == '.';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    private static boolean isValidAsciiValue(byte[] value) {
+        for (byte b : value) {
+            int u = b & 0xff;
+            if (u < 0x20 || u > 0x7e) return false;
+        }
+        return true;
     }
 
     private static final class SerialExecutor implements Executor {
@@ -169,7 +250,24 @@ final class ModuleClientCall<Request, Response> extends ClientCall<Request, Resp
         SerialExecutor(Executor delegate) { this.delegate = delegate; }
         @Override public synchronized void execute(Runnable task) {
             queue.addLast(task);
-            if (!running) { running = true; delegate.execute(this::drain); }
+            if (!running) {
+                running = true;
+                try {
+                    delegate.execute(this::drain);
+                } catch (RejectedExecutionException rejected) {
+                    running = false;
+                    running = true;
+                    try {
+                        ForkJoinPool.commonPool().execute(this::drain);
+                    } catch (Throwable t) {
+                        running = false;
+                        throw t;
+                    }
+                } catch (Throwable t) {
+                    running = false;
+                    throw t;
+                }
+            }
         }
         private void drain() {
             while (true) {

@@ -137,6 +137,8 @@ jobs:
         run: |
           cargo fmt --manifest-path cmd/protoc-gen-synurang-ffi/Cargo.toml --check
           cargo clippy --locked --manifest-path cmd/protoc-gen-synurang-ffi/Cargo.toml --all-targets
+          cargo clippy --manifest-path crates/synurang-call/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path crates/synurang-host/Cargo.toml --all-targets --all-features -- -D warnings
 
       - name: Check Go vet
         run: go vet -unsafeptr=false ./...
@@ -301,8 +303,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             protobuf-compiler \
             libprotobuf-dev \
-            protobuf-compiler-grpc \
-            libgrpc++-dev \
             pkg-config \
             libclang-dev \
             clang \
@@ -408,8 +408,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             protobuf-compiler \
             libprotobuf-dev \
-            protobuf-compiler-grpc \
-            libgrpc++-dev \
             pkg-config \
             libclang-dev \
             cmake \
@@ -529,6 +527,194 @@ jobs:
 
       - name: Run shared-memory & frame-queue conformance suites
         run: make test_shared_memory test_shared_memory_queue
+
+  test-ipc:
+    name: Cross-language SIPC v1 unit & E2E matrix (Linux)
+    needs: [preflight]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: ${{ env.JAVA_VERSION }}
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: 'stable'
+          cache: true
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: test-ipc-${{ runner.os }}
+          workspaces: |
+            cmd/protoc-gen-synurang-ffi -> target
+            crates/synurang-call -> target
+            crates/synurang-host -> target
+            test/ipc/rust_peer -> target
+      - uses: swift-actions/setup-swift@7ca6abe6b3b0e8b5421b88be48feee39cbf52c6a # v2
+        with:
+          swift-version: ${{ env.SWIFT_VERSION }}
+
+      - name: Install system & protoc dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            protobuf-compiler \
+            libprotobuf-dev \
+            cmake \
+            build-essential \
+            curl
+          go install "google.golang.org/protobuf/cmd/protoc-gen-go@${PROTOC_GEN_GO_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          dart pub global activate protoc_plugin "${DART_PROTOC_PLUGIN_VERSION}"
+          echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+          npm ci --prefix typescript --no-audit --no-fund
+          flutter pub get
+          make download_grpc_jars
+
+      - name: Run all SIPC v1 unit tests and 123-pair E2E matrix
+        run: |
+          SYNURANG_IPC_REQUIRE_SWIFT=1 make test_ipc
+          make build_process_all run_process_multilang
+
+  test-ipc-macos:
+    name: macOS Darwin SIPC v1 tests
+    needs: [preflight]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: test-ipc-macos-${{ runner.os }}
+          workspaces: |
+            crates/synurang-call -> target
+            crates/synurang-host -> target
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Run Rust, Go, TypeScript, Python, Java, C++, and Swift IPC tests on macOS
+        run: |
+          cargo test --manifest-path crates/synurang-call/Cargo.toml
+          cargo test --manifest-path crates/synurang-host/Cargo.toml
+          go test -race ./pkg/module ./pkg/call ./pkg/ipc ./pkg/callgrpc
+          npm ci --prefix typescript --no-audit --no-fund
+          npm run --prefix typescript build
+          node test/typescript/ipc_test.mjs
+          python3 -m unittest discover -s test/python -p 'test_ipc.py' -v
+          make download_grpc_jars
+          bash test/java/run_ipc_test.sh
+          bash test/cpp/run_ipc_test.sh
+          swift test --package-path swift --filter IpcTests
+
+  test-ipc-windows:
+    name: Windows Named Pipe SIPC v1 tests
+    needs: [preflight]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' }}
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: test-ipc-windows-${{ runner.os }}
+          workspaces: |
+            crates/synurang-host -> target
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: typescript/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Run Rust Windows IPC tests
+        run: |
+          cargo test --manifest-path crates/synurang-call/Cargo.toml
+          cargo test --manifest-path crates/synurang-host/Cargo.toml --features ipc
+
+      - name: Run Go Windows Named Pipe IPC tests
+        run: go test -race -v ./pkg/ipc ./pkg/callgrpc ./pkg/module
+
+      - name: Run TypeScript Windows IPC tests
+        run: |
+          npm ci --prefix typescript --no-audit --no-fund
+          npm run --prefix typescript build
+          node test/typescript/ipc_test.mjs
+
+      - name: Run Python ctypes Windows Named Pipe IPC tests
+        run: python -m unittest discover -s test/python -p "test_ipc.py" -v
+
+      - name: Run C# Windows Named Pipe IPC tests
+        run: dotnet run --project test/csharp/IpcTests/Synurang.Call.IpcTests.csproj
+
+      - name: Run Java Windows IPC tests
+        shell: bash
+        run: |
+          make download_grpc_jars
+          bash test/java/run_ipc_test.sh
+
+      - name: Build and run C++ Windows Named Pipe IPC tests (MSVC)
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VSINSTALL=%%i"
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cl /nologo /W4 /std:c++17 /EHsc /Iinclude test\cpp\ipc_test.cpp ws2_32.lib /Fe:ipc_test.exe || exit /b 1
+          ipc_test.exe || exit /b 1
+          del /f /q ipc_test.exe ipc_test.obj
 
   build-maven:
     name: Build & verify Maven AAR / Desktop JAR bundles
@@ -682,14 +868,14 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            protobuf-compiler libprotobuf-dev protobuf-compiler-grpc libgrpc++-dev \
+            protobuf-compiler libprotobuf-dev \
             pkg-config libclang-dev cmake build-essential curl
           flutter pub get
           make test_bruteforce_plugin_go test_bruteforce_hybrid_csharp test_bruteforce_hybrid_swift BRUTE_DURATION=15s
 
   release-nightly:
     name: Publish rolling nightly pre-release
-    needs: [preflight, codegen, test-core, test-ffi-hosts, test-call-runtime, build-maven, build-python]
+    needs: [preflight, codegen, test-core, test-ffi-hosts, test-call-runtime, test-ipc, test-ipc-macos, test-ipc-windows, build-maven, build-python]
     concurrency:
       group: ${{ github.workflow }}-release-nightly
       cancel-in-progress: false
@@ -700,6 +886,9 @@ jobs:
       needs.test-core.result == 'success' &&
       needs.test-ffi-hosts.result == 'success' &&
       needs.test-call-runtime.result == 'success' &&
+      needs.test-ipc.result == 'success' &&
+      needs.test-ipc-macos.result == 'success' &&
+      needs.test-ipc-windows.result == 'success' &&
       needs.build-maven.result == 'success' &&
       needs.build-python.result == 'success' && (
         (github.event_name == 'push' && github.repository == 'ivere27/synurang' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) ||
@@ -749,7 +938,7 @@ jobs:
 
   prepare-release:
     name: Stage & verify draft GitHub Release
-    needs: [preflight, codegen, test-core, test-ffi-hosts, test-call-runtime, build-maven, build-python]
+    needs: [preflight, codegen, test-core, test-ffi-hosts, test-call-runtime, test-ipc, test-ipc-macos, test-ipc-windows, build-maven, build-python]
     concurrency:
       group: ${{ github.workflow }}-release-${{ github.ref }}
       cancel-in-progress: false
@@ -760,6 +949,9 @@ jobs:
       needs.test-core.result == 'success' &&
       needs.test-ffi-hosts.result == 'success' &&
       needs.test-call-runtime.result == 'success' &&
+      needs.test-ipc.result == 'success' &&
+      needs.test-ipc-macos.result == 'success' &&
+      needs.test-ipc-windows.result == 'success' &&
       needs.build-maven.result == 'success' &&
       needs.build-python.result == 'success' &&
       github.event_name == 'push' &&

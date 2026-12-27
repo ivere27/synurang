@@ -176,7 +176,10 @@ fn main() {
     let mut passed = 0;
     let mut failed = 0;
 
-    let tests: Vec<(&str, Box<dyn Fn(&synurang_host::PluginHost) -> Result<(), String>>)> = vec![
+    let tests: Vec<(
+        &str,
+        Box<dyn Fn(&synurang_host::PluginHost) -> Result<(), String>>,
+    )> = vec![
         ("[1/4] Unary RPC", Box::new(test_unary)),
         ("[2/4] Server Streaming", Box::new(test_server_stream)),
         ("[3/4] Client Streaming", Box::new(test_client_stream)),

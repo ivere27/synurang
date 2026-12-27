@@ -26,25 +26,26 @@ struct AllocInfo {
 unsafe impl Send for AllocInfo {}
 
 /// Thread-safe registry for tracking allocations
-static ALLOC_REGISTRY: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<usize, AllocInfo>>> = 
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static ALLOC_REGISTRY: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, AllocInfo>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
 impl FfiData {
     pub fn from_vec(v: Vec<u8>) -> Self {
         let len = v.len() as i64;
         let cap = v.capacity();
         let v_len = v.len();
-        
+
         let ptr = v.leak().as_mut_ptr();
-        
+
         // Register for later deallocation
         if let Ok(mut registry) = ALLOC_REGISTRY.lock() {
             registry.insert(ptr as usize, AllocInfo { len: v_len, cap });
         }
-        
-        FfiData { 
-            data: ptr as *mut c_void, 
-            len 
+
+        FfiData {
+            data: ptr as *mut c_void,
+            len,
         }
     }
 
@@ -97,11 +98,7 @@ pub extern "C" fn StopGrpcServer() -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn InvokeBackend(
-    method: *const c_char,
-    _data: *const c_void,
-    len: i64,
-) -> FfiData {
+pub extern "C" fn InvokeBackend(method: *const c_char, _data: *const c_void, len: i64) -> FfiData {
     let method_str = c_str_to_string(method);
     println!("[Rust] InvokeBackend called: {} (len: {})", method_str, len);
 
@@ -137,13 +134,25 @@ pub extern "C" fn FreeFfiData(data: *mut c_void) {
 
 // Streaming stubs (not implemented in this mock)
 #[no_mangle]
-pub extern "C" fn InvokeBackendServerStream(_method: *const c_char, _data: *const c_void, _len: i64) -> i64 { -1 }
+pub extern "C" fn InvokeBackendServerStream(
+    _method: *const c_char,
+    _data: *const c_void,
+    _len: i64,
+) -> i64 {
+    -1
+}
 #[no_mangle]
-pub extern "C" fn InvokeBackendClientStream(_method: *const c_char) -> i64 { -1 }
+pub extern "C" fn InvokeBackendClientStream(_method: *const c_char) -> i64 {
+    -1
+}
 #[no_mangle]
-pub extern "C" fn InvokeBackendBidiStream(_method: *const c_char) -> i64 { -1 }
+pub extern "C" fn InvokeBackendBidiStream(_method: *const c_char) -> i64 {
+    -1
+}
 #[no_mangle]
-pub extern "C" fn SendStreamData(_stream_id: i64, _data: *const c_void, _len: i64) -> i32 { 0 }
+pub extern "C" fn SendStreamData(_stream_id: i64, _data: *const c_void, _len: i64) -> i32 {
+    0
+}
 #[no_mangle]
 pub extern "C" fn CloseStream(_stream_id: i64) {}
 #[no_mangle]
@@ -159,10 +168,24 @@ pub extern "C" fn SendFfiResponse(_request_id: i64, _data: *const c_void, _len: 
 
 // Cache stubs
 #[no_mangle]
-pub extern "C" fn CacheGet(_store: *const c_char, _key: *const c_char) -> FfiData { FfiData::empty() }
+pub extern "C" fn CacheGet(_store: *const c_char, _key: *const c_char) -> FfiData {
+    FfiData::empty()
+}
 #[no_mangle]
-pub extern "C" fn CachePut(_store: *const c_char, _key: *const c_char, _data: *const c_void, _len: i64, _ttl: i64) -> i32 { 0 }
+pub extern "C" fn CachePut(
+    _store: *const c_char,
+    _key: *const c_char,
+    _data: *const c_void,
+    _len: i64,
+    _ttl: i64,
+) -> i32 {
+    0
+}
 #[no_mangle]
-pub extern "C" fn CacheContains(_store: *const c_char, _key: *const c_char) -> i32 { 0 }
+pub extern "C" fn CacheContains(_store: *const c_char, _key: *const c_char) -> i32 {
+    0
+}
 #[no_mangle]
-pub extern "C" fn CacheDelete(_store: *const c_char, _key: *const c_char) -> i32 { 0 }
+pub extern "C" fn CacheDelete(_store: *const c_char, _key: *const c_char) -> i32 {
+    0
+}

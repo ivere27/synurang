@@ -209,7 +209,6 @@ fn host() -> ModuleHost {
             ModuleOptions {
                 capacity: 1,
                 command_capacity: 1,
-                ..Default::default()
             },
         )
         .unwrap()
@@ -273,6 +272,21 @@ fn cancelled_futures_and_runtime_shutdown_retain_ownership() {
         assert_eq!(rejected_half.recv().await.unwrap(), Some(vec![42]));
         assert_eq!(rejected_half.recv().await.unwrap(), None);
         rejected_half.close().await;
+
+        // Inherent ModuleHost::unary and server_stream must ignore request_closed on early reply.
+        assert_eq!(
+            host.unary("/test.Calls/Early", &[254], Default::default())
+                .await
+                .unwrap(),
+            vec![42]
+        );
+        let early_ss = host
+            .server_stream("/test.Calls/Early", &[254], Default::default())
+            .await
+            .unwrap();
+        assert_eq!(early_ss.recv().await.unwrap(), Some(vec![42]));
+        assert_eq!(early_ss.recv().await.unwrap(), None);
+        early_ss.close().await;
 
         // A write failure must not peek past a message already delivered to an
         // unpolled receive future. Cancelling that future must still replay it.

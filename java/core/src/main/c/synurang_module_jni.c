@@ -18,7 +18,11 @@ static void wakeup(void* data) {
     ModuleContext* context = (ModuleContext*)data;
     JNIEnv* env = NULL;
     int attached = (*context->vm)->GetEnv(context->vm, (void**)&env, JNI_VERSION_1_6) == JNI_EDETACHED;
+#ifdef __ANDROID__
+    if (attached && (*context->vm)->AttachCurrentThreadAsDaemon(context->vm, &env, NULL) != JNI_OK) return;
+#else
     if (attached && (*context->vm)->AttachCurrentThreadAsDaemon(context->vm, (void**)&env, NULL) != JNI_OK) return;
+#endif
     if (env != NULL) {
         (*env)->CallVoidMethod(env, context->callback, context->wakeup);
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);

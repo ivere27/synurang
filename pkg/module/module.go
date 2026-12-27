@@ -9,6 +9,7 @@ import (
 	"github.com/ivere27/synurang/pkg/ffierror"
 	"google.golang.org/protobuf/proto"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -107,6 +108,7 @@ type Call struct {
 	retained                      uint64
 	terminal                      error
 	wakeup                        func()
+	pullInput                     func() ([]byte, error)
 }
 
 func (call *Call) Context() context.Context { return call.ctx }
@@ -185,6 +187,21 @@ func (call *Call) RecvBytes() ([]byte, error) {
 			call.mu.Unlock()
 			return nil, io.EOF
 		}
+		if call.pullInput != nil {
+			pull := call.pullInput
+			call.mu.Unlock()
+			data, err := pull()
+			if err != nil {
+				if errors.Is(err, io.EOF) {
+					call.mu.Lock()
+					call.halfClosed = true
+					call.mu.Unlock()
+					return nil, io.EOF
+				}
+				return nil, err
+			}
+			return data, nil
+		}
 		changed := call.changedLocked()
 		call.mu.Unlock()
 		select {
@@ -246,6 +263,8 @@ func (call *Call) finish(err error) {
 	if !call.finished {
 		if errors.Is(err, context.DeadlineExceeded) {
 			err = ffierror.New(0, "Deadline exceeded", 4)
+		} else if errors.Is(err, context.Canceled) {
+			err = ffierror.New(0, "Call cancelled", 1)
 		}
 		call.terminal, call.finished = err, true
 		call.input = nil
@@ -403,6 +422,7 @@ func (instance *Instance) receive(id uint64) (kind, code int, data []byte, statu
 		if payload.GrpcCode < 1 || payload.GrpcCode > 16 {
 			payload.GrpcCode = 2
 		}
+		payload.Message = strings.ToValidUTF8(payload.Message, "\uFFFD")
 		data, _ = proto.Marshal(payload)
 		return 2, int(payload.GrpcCode), data, 0
 	}

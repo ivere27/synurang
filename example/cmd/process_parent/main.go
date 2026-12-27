@@ -1,3 +1,5 @@
+// Process mode parent example — spawns a child over zero-gRPC SIPC v1 (pkg/ipc)
+// and consumes it using standard generated gRPC stubs via pkg/callgrpc.
 package main
 
 import (
@@ -11,9 +13,8 @@ import (
 	"time"
 
 	pb "github.com/ivere27/synurang/example/pkg/api"
-	"github.com/ivere27/synurang/pkg/synurang"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/health/grpc_health_v1"
+	"github.com/ivere27/synurang/pkg/callgrpc"
+	"github.com/ivere27/synurang/pkg/ipc"
 )
 
 func main() {
@@ -28,35 +29,18 @@ func main() {
 	cmd := exec.Command(*childPath)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	
-	// StartProcess handles the IPC channel setup
-	// On Unix: socketpair + fd inheritance
-	// On Windows: named pipes
+
 	ctx := context.Background()
-	conn, err := synurang.StartProcess(ctx, cmd, grpc.WithBlock())
+	proc, err := ipc.Spawn(ctx, cmd)
 	if err != nil {
-		log.Fatalf("StartProcess failed: %v", err)
+		log.Fatalf("ipc.Spawn failed: %v", err)
 	}
-	// Ensure child is cleaned up when we exit
-	defer func() {
-		conn.Close()
-		if cmd.Process != nil {
-			cmd.Process.Kill()
-		}
-	}()
+	defer proc.Close()
 
-	log.Println("Connected to child process!")
-	
-	// Verify Health
-	healthClient := grpc_health_v1.NewHealthClient(conn)
-	hResp, err := healthClient.Check(ctx, &grpc_health_v1.HealthCheckRequest{})
-	if err != nil {
-		log.Fatalf("Health check failed: %v", err)
-	}
-	log.Printf("Child Health: %s", hResp.Status)
+	log.Println("Connected to child process via SIPC v1!")
 
-	// Create Greeter Client
-	client := pb.NewGoGreeterServiceClient(conn)
+	// Standard generated gRPC client works unchanged over pkg/ipc via callgrpc.New.
+	client := pb.NewGoGreeterServiceClient(callgrpc.New(proc.Client()))
 
 	// 1. Unary RPC
 	log.Println("\n=== 1. Unary RPC ===")
@@ -64,7 +48,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("Unary failed: %v", err)
 	}
-	log.Printf("Unary Response: %s", uResp.Message)
+	log.Printf("Unary Response: %s (from=%s)", uResp.Message, uResp.From)
 
 	// 2. Server Streaming
 	log.Println("\n=== 2. Server Streaming ===")
@@ -107,7 +91,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("BidiStream failed: %v", err)
 	}
-	
+
 	waitc := make(chan struct{})
 	go func() {
 		for {
@@ -128,9 +112,9 @@ func main() {
 		if err := bStream.Send(&pb.HelloRequest{Name: fmt.Sprintf("Ping %d", i)}); err != nil {
 			log.Fatalf("Bidi Send failed: %v", err)
 		}
-		time.Sleep(100 * time.Millisecond) // Simulate work
+		time.Sleep(100 * time.Millisecond)
 	}
-	bStream.CloseSend()
+	_ = bStream.CloseSend()
 	<-waitc
 
 	log.Println("\nAll RPC examples completed successfully!")

@@ -7,8 +7,16 @@ from .protolite import DecodeError, EncodeError, Field, ProtoError, ProtoMessage
 from .transport import FfiTransport, Metadata, MetadataValue, RpcStream, RpcTransport
 from .module import (ModuleHost, ModuleCall, AsyncModuleHost, AsyncModuleCall,
                      TypedModuleCall, TypedAsyncModuleCall, RequestClosedError)
+from .ipc import (ENV_VAR_IPC, IpcClient, IpcCall, IpcProcess,
+                  AsyncIpcClient, AsyncIpcCall, AsyncIpcProcess,
+                  IpcServer, IpcServerCall, encode_core_error, decode_core_error)
 
 __all__ = [
+    "ENV_VAR_IPC",
+    "IpcClient", "IpcCall", "IpcProcess",
+    "AsyncIpcClient", "AsyncIpcCall", "AsyncIpcProcess",
+    "IpcServer", "IpcServerCall",
+    "encode_core_error", "decode_core_error",
     "ModuleHost", "ModuleCall", "AsyncModuleHost", "AsyncModuleCall",
     "TypedModuleCall", "TypedAsyncModuleCall",
     "RequestClosedError",

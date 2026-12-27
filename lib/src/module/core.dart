@@ -52,10 +52,20 @@ final class CancellationToken {
   void removeListener(void Function() callback) => _listeners.remove(callback);
 }
 
+final class MetadataEntry {
+  final String key;
+  final Uint8List value;
+  const MetadataEntry(this.key, this.value);
+  factory MetadataEntry.text(String key, String value) =>
+      MetadataEntry(key, Uint8List.fromList(utf8.encode(value)));
+  String get textValue => utf8.decode(value);
+}
+
 final class CallOptions {
   final Duration? timeout;
   final CancellationToken? cancellation;
-  const CallOptions({this.timeout, this.cancellation});
+  final List<MetadataEntry> metadata;
+  const CallOptions({this.timeout, this.cancellation, this.metadata = const []});
 
   void validate() {
     if (timeout != null && timeout!.isNegative) {
@@ -108,6 +118,47 @@ final class ReadResult {
   const ReadResult(this.kind, {this.code = 0, this.data});
 }
 
+void _writeVarint(BytesBuilder builder, int value) {
+  if (value >= 0) {
+    var v = value;
+    while (v >= 0x80) {
+      builder.addByte((v & 0x7f) | 0x80);
+      v = v ~/ 128;
+    }
+    builder.addByte(v);
+    return;
+  }
+  // Two's-complement 64-bit encoding safe across native VM and JS.
+  var lo = value & 0xffffffff;
+  var hi = 0xffffffff;
+  for (var i = 0; i < 9; i++) {
+    builder.addByte((lo & 0x7f) | 0x80);
+    final carry = hi & 0x7f;
+    lo = (lo >>> 7) | (carry << 25);
+    hi = hi >>> 7;
+  }
+  builder.addByte(1);
+}
+
+Uint8List encodeCoreError(int grpcCode, String message, {int code = 0}) {
+  final builder = BytesBuilder(copy: false);
+  if (code != 0) {
+    builder.addByte(0x08);
+    _writeVarint(builder, code);
+  }
+  if (message.isNotEmpty) {
+    final msgBytes = utf8.encode(message);
+    builder.addByte(0x12);
+    _writeVarint(builder, msgBytes.length);
+    builder.add(msgBytes);
+  }
+  if (grpcCode != 0) {
+    builder.addByte(0x18);
+    _writeVarint(builder, grpcCode);
+  }
+  return builder.takeBytes();
+}
+
 RpcError rpcStatus(int code, [Uint8List? details]) {
   var message = switch (code) {
     1 => 'Call cancelled',
@@ -120,20 +171,42 @@ RpcError rpcStatus(int code, [Uint8List? details]) {
       var position = 0;
       int varint() {
         var value = 0;
-        for (var shift = 0; shift < 63; shift += 7) {
+        var factor = 1;
+        var overflow = false;
+        for (var i = 0; i < 10; i++) {
+          if (position >= details.length) {
+            throw const FormatException('Truncated varint');
+          }
           final byte = details[position++];
-          value |= (byte & 127) << shift;
-          if (byte < 128) return value;
+          if (i == 9) {
+            if (byte >= 0x80 || byte > 0x01) {
+              throw const FormatException('Malformed varint');
+            }
+            if (byte != 0) overflow = true;
+            return overflow ? -1 : value;
+          }
+          final low = byte & 0x7f;
+          if (i < 7) {
+            value += low * factor;
+            factor *= 128;
+          } else if (low != 0) {
+            overflow = true;
+          }
+          if (byte < 0x80) return overflow ? -1 : value;
         }
         throw const FormatException('Malformed varint');
       }
 
       while (position < details.length) {
         final tag = varint();
+        if (tag <= 0) throw const FormatException('Invalid tag');
         switch (tag & 7) {
           case 0:
             varint();
           case 1:
+            if (details.length - position < 8) {
+              throw const FormatException('Truncated fixed64');
+            }
             position += 8;
           case 2:
             final size = varint();
@@ -145,6 +218,9 @@ RpcError rpcStatus(int code, [Uint8List? details]) {
             }
             position += size;
           case 5:
+            if (details.length - position < 4) {
+              throw const FormatException('Truncated fixed32');
+            }
             position += 4;
           default:
             throw const FormatException('Unknown wire type');
@@ -414,8 +490,12 @@ Future<O> unary<I, O>(Transport transport, Method method, I request,
     {CallOptions options = const CallOptions()}) async {
   final call = await transport.open(method, options: options);
   try {
-    await call.send(input.encode(request));
-    await call.halfClose();
+    try {
+      await call.send(input.encode(request));
+      await call.halfClose();
+    } on RequestClosedError {
+      // Proceed to recv() so immediate server TERMINAL errors surface cleanly.
+    }
     return await _single(call, output);
   } finally {
     await call.close();
@@ -427,8 +507,12 @@ Stream<O> serverStream<I, O>(Transport transport, Method method, I request,
     {CallOptions options = const CallOptions()}) async* {
   final call = await transport.open(method, options: options);
   try {
-    await call.send(input.encode(request));
-    await call.halfClose();
+    try {
+      await call.send(input.encode(request));
+      await call.halfClose();
+    } on RequestClosedError {
+      // Proceed to recv() so immediate server TERMINAL errors surface cleanly.
+    }
     while (true) {
       final bytes = await call.recv();
       if (bytes == null) return;

@@ -46,7 +46,7 @@ class SynurangJni {
     /**
      * Fork + exec a child process with the given socketpair fd.
      * <p>
-     * Child: dup2(childFd, 3), close fds > 3, set SYNURANG_IPC=3, execve.
+     * Child: dup2(childFd, 3), close fds > 3, set SYNURANG_IPC=fd:3, execve.
      * Parent: closes childFd, returns child pid.
      *
      * @return child pid
@@ -56,8 +56,14 @@ class SynurangJni {
     /** Send a signal to a process. */
     static native void nativeKill(int pid, int signal);
 
-    /** Wait for process to exit. Returns exit code or -1. */
+    /** Wait for process to exit. Returns exit code, 128+sig, or -1. */
     static native int nativeWaitPid(int pid);
+
+    /**
+     * Non-blocking waitpid(pid, WNOHANG).
+     * Returns -2 if still running, exit code (>= 0 or 128+sig) if exited, or -1 if already reaped/invalid.
+     */
+    public static native int nativeTryWaitPid(int pid);
 
     /** Check if process is still alive (kill(pid, 0)). */
     static native boolean nativeIsAlive(int pid);

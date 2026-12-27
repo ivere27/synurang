@@ -9,13 +9,11 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
-import 'package:grpc/grpc.dart' as grpc;
+import 'package:synurang/module.dart' as mod;
 import 'package:synurang/synurang.dart' show FfiError;
-import 'package:synurang/src/process.dart';
 import 'package:test/test.dart';
 
 import '../../../example/lib/src/generated/example.pb.dart' as pb;
-import '../../../example/lib/src/generated/example.pbgrpc.dart' as pbgrpc;
 
 void main() {
   group('Dart Host Bruteforce', () {
@@ -108,10 +106,10 @@ void main() {
       final maxFdDelta = _envInt('SYNURANG_BRUTE_MAX_FD_DELTA', 48);
       final maxRssMbDelta = _envInt('SYNURANG_BRUTE_MAX_RSS_MB_DELTA', 256);
 
-      final executable = _resolvePath(_exeName('bin/process_child_tcp'));
+      final executable = _resolvePath(_exeName('bin/process_child'));
       if (!File(executable).existsSync()) {
         fail(
-            'process child not found: $executable (run `make build_process_tcp_child`)');
+            'process child not found: $executable (run `make build_process_example`)');
       }
 
       final baseline = await _captureResources();
@@ -130,12 +128,11 @@ void main() {
         }
         final phase = remaining < phaseDuration ? remaining : phaseDuration;
 
-        SynurangProcess? proc;
+        mod.IpcProcess? proc;
         try {
-          proc = await SynurangProcess.start(executable);
-          final client = pbgrpc.GoGreeterServiceClient(proc.channel);
+          proc = await mod.IpcClient.spawn(executable);
           final result = await _runProcessPhase(
-            client: client,
+            client: proc.client,
             duration: phase,
             workers: workers,
             seedBase: rounds * 917,
@@ -149,7 +146,7 @@ void main() {
           }
         } finally {
           if (proc != null) {
-            await proc.shutdown();
+            await proc.close();
           }
         }
       }
@@ -413,8 +410,23 @@ void _pluginChaos(
   _pluginUnary(plugin, pluginName, workerId, rnd);
 }
 
+const _mdUnary = mod.Method('/example.v1.GoGreeterService/Bar');
+const _mdServer = mod.Method(
+  '/example.v1.GoGreeterService/BarServerStream',
+  responseStream: true,
+);
+const _mdClient = mod.Method(
+  '/example.v1.GoGreeterService/BarClientStream',
+  requestStream: true,
+);
+const _mdBidi = mod.Method(
+  '/example.v1.GoGreeterService/BarBidiStream',
+  requestStream: true,
+  responseStream: true,
+);
+
 Future<_PhaseResult> _runProcessPhase({
-  required pbgrpc.GoGreeterServiceClient client,
+  required mod.Transport client,
   required Duration duration,
   required int workers,
   required int seedBase,
@@ -459,7 +471,7 @@ Future<_PhaseResult> _runProcessPhase({
 }
 
 Future<void> _runProcessRandomOp(
-    pbgrpc.GoGreeterServiceClient client, Random rnd, int workerId) async {
+    mod.Transport client, Random rnd, int workerId) async {
   final x = rnd.nextInt(100);
   if (x < 35) {
     await _processUnary(client, rnd, workerId);
@@ -474,7 +486,7 @@ Future<void> _runProcessRandomOp(
   }
 }
 
-grpc.CallOptions _opts(Duration timeout) => grpc.CallOptions(timeout: timeout);
+mod.CallOptions _opts(Duration timeout) => mod.CallOptions(timeout: timeout);
 
 Duration _randomTimeout(Random rnd) {
   final n = rnd.nextInt(100);
@@ -484,102 +496,170 @@ Duration _randomTimeout(Random rnd) {
 }
 
 Future<void> _processUnary(
-    pbgrpc.GoGreeterServiceClient client, Random rnd, int workerId) async {
+    mod.Transport client, Random rnd, int workerId) async {
   final marker = 'u-$workerId-${rnd.nextInt(1 << 30)}';
-  final resp = await client.bar(
-    pb.HelloRequest()..name = marker,
-    options: _opts(_randomTimeout(rnd)),
-  );
-  if (resp.message.isEmpty || !resp.message.contains(marker)) {
-    throw StateError('unary mismatch');
+  final call =
+      await client.open(_mdUnary, options: _opts(_randomTimeout(rnd)));
+  try {
+    await call.send((pb.HelloRequest()..name = marker).writeToBuffer());
+    await call.halfClose();
+    final bytes = await call.recv();
+    if (bytes == null) {
+      throw StateError('unary returned empty response');
+    }
+    final eof = await call.recv();
+    if (eof != null) {
+      throw StateError('unary returned multiple responses');
+    }
+    final resp = pb.HelloResponse.fromBuffer(bytes);
+    if (resp.message.isEmpty || !resp.message.contains(marker)) {
+      throw StateError('unary mismatch');
+    }
+  } finally {
+    await call.close();
   }
 }
 
 Future<void> _processServerStream(
-    pbgrpc.GoGreeterServiceClient client, Random rnd, int workerId) async {
+    mod.Transport client, Random rnd, int workerId) async {
   final marker = 'ss-$workerId-${rnd.nextInt(1 << 30)}';
-  final stream = client.barServerStream(
-    pb.HelloRequest()..name = marker,
-    options: _opts(_randomTimeout(rnd)),
-  );
+  final call =
+      await client.open(_mdServer, options: _opts(_randomTimeout(rnd)));
+  try {
+    await call.send((pb.HelloRequest()..name = marker).writeToBuffer());
+    await call.halfClose();
 
-  var received = 0;
-  await for (final msg in stream) {
-    if (msg.message.isEmpty) {
-      throw StateError('server-stream empty message');
+    var received = 0;
+    while (true) {
+      final bytes = await call.recv();
+      if (bytes == null) break;
+      final msg = pb.HelloResponse.fromBuffer(bytes);
+      if (msg.message.isEmpty) {
+        throw StateError('server-stream empty message');
+      }
+      received++;
     }
-    received++;
-  }
-  if (received == 0) {
-    throw StateError('server-stream returned zero messages');
+    if (received == 0) {
+      throw StateError('server-stream returned zero messages');
+    }
+  } finally {
+    await call.close();
   }
 }
 
 Future<void> _processClientStream(
-    pbgrpc.GoGreeterServiceClient client, Random rnd, int workerId) async {
+    mod.Transport client, Random rnd, int workerId) async {
   final count = 1 + rnd.nextInt(20);
-  final reqs = List<pb.HelloRequest>.generate(
-    count,
-    (i) => pb.HelloRequest()..name = 'cs-$workerId-$i-${rnd.nextInt(1 << 30)}',
-  );
-  final resp = await client.barClientStream(
-    Stream<pb.HelloRequest>.fromIterable(reqs),
-    options: _opts(_randomTimeout(rnd)),
-  );
-  if (resp.message.isEmpty) {
-    throw StateError('client-stream empty response');
+  final call =
+      await client.open(_mdClient, options: _opts(_randomTimeout(rnd)));
+  try {
+    var closedEarly = false;
+    for (var i = 0; i < count; i++) {
+      final req = pb.HelloRequest()
+        ..name = 'cs-$workerId-$i-${rnd.nextInt(1 << 30)}';
+      try {
+        await call.send(req.writeToBuffer());
+      } on mod.RequestClosedError {
+        closedEarly = true;
+        break;
+      }
+    }
+    if (!closedEarly) {
+      await call.halfClose();
+    }
+    final bytes = await call.recv();
+    if (bytes == null) {
+      throw StateError('client-stream empty response');
+    }
+    final eof = await call.recv();
+    if (eof != null) {
+      throw StateError('client-stream returned multiple responses');
+    }
+    final resp = pb.HelloResponse.fromBuffer(bytes);
+    if (resp.message.isEmpty) {
+      throw StateError('client-stream empty response');
+    }
+  } finally {
+    await call.close();
   }
 }
 
 Future<void> _processBidi(
-    pbgrpc.GoGreeterServiceClient client, Random rnd, int workerId) async {
+    mod.Transport client, Random rnd, int workerId) async {
   final count = 1 + rnd.nextInt(12);
-  final reqs = List<pb.HelloRequest>.generate(
-    count,
-    (i) => pb.HelloRequest()..name = 'bs-$workerId-$i-${rnd.nextInt(1 << 30)}',
-  );
-  final respStream = client.barBidiStream(
-    Stream<pb.HelloRequest>.fromIterable(reqs),
-    options: _opts(_randomTimeout(rnd)),
-  );
-  var received = 0;
-  await for (final msg in respStream) {
-    if (msg.message.isEmpty) {
-      throw StateError('bidi empty response');
+  final call =
+      await client.open(_mdBidi, options: _opts(_randomTimeout(rnd)));
+  try {
+    final recvFuture = () async {
+      var received = 0;
+      while (true) {
+        final bytes = await call.recv();
+        if (bytes == null) break;
+        final msg = pb.HelloResponse.fromBuffer(bytes);
+        if (msg.message.isEmpty) {
+          throw StateError('bidi empty response');
+        }
+        received++;
+      }
+      return received;
+    }();
+    Object? sendError;
+    try {
+      var closedEarly = false;
+      for (var i = 0; i < count; i++) {
+        final req = pb.HelloRequest()
+          ..name = 'bs-$workerId-$i-${rnd.nextInt(1 << 30)}';
+        try {
+          await call.send(req.writeToBuffer());
+        } on mod.RequestClosedError {
+          closedEarly = true;
+          break;
+        }
+      }
+      if (!closedEarly) {
+        await call.halfClose();
+      }
+    } catch (e) {
+      sendError = e;
     }
-    received++;
-  }
-  if (received == 0) {
-    throw StateError('bidi returned zero responses');
+    final received = await recvFuture;
+    if (sendError != null) {
+      throw sendError;
+    }
+    if (received == 0) {
+      throw StateError('bidi returned zero responses');
+    }
+  } finally {
+    await call.close();
   }
 }
 
 Future<void> _processChaos(
-    pbgrpc.GoGreeterServiceClient client, Random rnd, int workerId) async {
+    mod.Transport client, Random rnd, int workerId) async {
   final x = rnd.nextInt(100);
   if (x < 25) {
     try {
-      await client.bar(
-        pb.HelloRequest()..name = 'chaos-immediate-cancel',
+      final call = await client.open(
+        _mdUnary,
         options: _opts(const Duration(milliseconds: 1)),
       );
+      try {
+        await call.send(
+          (pb.HelloRequest()..name = 'chaos-immediate-cancel').writeToBuffer(),
+        );
+        await call.halfClose();
+        await call.recv();
+      } finally {
+        await call.close();
+      }
     } catch (_) {
       // expected sometimes
     }
     return;
   }
   if (x < 50) {
-    final count = 1 + rnd.nextInt(4);
-    final reqs = List<pb.HelloRequest>.generate(
-      count,
-      (i) => pb.HelloRequest()
-        ..name = 'chaos-cs-$workerId-$i-${rnd.nextInt(1 << 30)}',
-    );
     try {
-      await client.barClientStream(
-        Stream<pb.HelloRequest>.fromIterable(reqs),
-        options: _opts(Duration(milliseconds: 20 + rnd.nextInt(80))),
-      );
+      await _processClientStream(client, rnd, workerId);
     } catch (_) {
       // expected sometimes
     }
@@ -587,12 +667,21 @@ Future<void> _processChaos(
   }
   if (x < 75) {
     final size = 64 * 1024 + rnd.nextInt(192 * 1024);
-    await client.bar(
-      pb.HelloRequest()
-        ..name = 'boundary'
-        ..language = 'B' * size,
+    final call = await client.open(
+      _mdUnary,
       options: _opts(Duration(milliseconds: 500 + rnd.nextInt(1500))),
     );
+    try {
+      final req = pb.HelloRequest()
+        ..name = 'boundary'
+        ..language = 'B' * size;
+      await call.send(req.writeToBuffer());
+      await call.halfClose();
+      await call.recv();
+      await call.recv();
+    } finally {
+      await call.close();
+    }
     return;
   }
   if (x < 90) {
@@ -616,12 +705,13 @@ bool _isExpectedPluginError(Object err) {
 
 bool _isExpectedProcessError(Object err) {
   if (err is TimeoutException) return true;
-  if (err is grpc.GrpcError) {
+  if (err is mod.RequestClosedError) return true;
+  if (err is mod.RpcError) {
     switch (err.code) {
-      case grpc.StatusCode.cancelled:
-      case grpc.StatusCode.deadlineExceeded:
-      case grpc.StatusCode.unavailable:
-      case grpc.StatusCode.aborted:
+      case 1: // CANCELLED
+      case 4: // DEADLINE_EXCEEDED
+      case 10: // ABORTED
+      case 14: // UNAVAILABLE
         return true;
       default:
         break;
@@ -636,7 +726,8 @@ bool _isExpectedProcessError(Object err) {
       msg.contains('broken pipe') ||
       msg.contains('eof') ||
       msg.contains('connection error') ||
-      msg.contains('forcefully terminated');
+      msg.contains('forcefully terminated') ||
+      msg.contains('ipc connection closed');
 }
 
 class _ResourceSnapshot {
