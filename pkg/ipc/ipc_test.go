@@ -1552,13 +1552,32 @@ func TestPeerWriteHalfCloseWithSaturatedOutboundReleasesConnAndDrains(t *testing
 		t.Fatalf("CloseWrite: %v", err)
 	}
 
-	// Because maxConns == 1, a second client can only succeed if the first connection exited promptly.
+	// Because maxConns == 1, a second client can only succeed once the first connection
+	// processes EOF, unblocks conn.Write(), and releases its slot.
+	deadline := time.Now().Add(3 * time.Second)
+	var (
+		c2      *ipc.Client
+		lastErr error
+	)
+	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		attemptTimeout := min(time.Second, rem)
+		attemptCtx, attemptCancel := context.WithTimeout(context.Background(), attemptTimeout)
+		c2, lastErr = ipc.Connect(attemptCtx, ep)
+		attemptCancel()
+		if lastErr == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if lastErr != nil {
+		t.Fatalf("second client connect failed (possible maxConns leak/deadlock): %v", lastErr)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	c2, err := ipc.Connect(ctx, ep)
-	if err != nil {
-		t.Fatalf("second client connect failed (possible maxConns leak/deadlock): %v", err)
-	}
 	out, err := c2.Unary(ctx, "/synurang.test.Calls/Unary", enc(77))
 	if err != nil {
 		t.Fatalf("second client unary failed: %v", err)
