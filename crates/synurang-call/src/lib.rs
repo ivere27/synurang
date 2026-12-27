@@ -885,7 +885,10 @@ impl Router {
                 None
             }
             Some(m) if shape.is_some_and(|s| s != (m.request_stream, m.response_stream)) => {
-                shared.stop(RpcError::new(3, "RPC cardinality does not match the service"));
+                shared.stop(RpcError::new(
+                    3,
+                    "RPC cardinality does not match the service",
+                ));
                 None
             }
             Some(_) if timeout_ms == Some(0) => {
@@ -922,14 +925,10 @@ impl Router {
                     impl Drop for TerminalGuard {
                         fn drop(&mut self) {
                             if !self.finished {
-                                let mut st = self
-                                    .shared
-                                    .state
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
+                                let mut st =
+                                    self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
                                 if st.terminal.is_none() {
-                                    st.terminal =
-                                        Some(Err(RpcError::new(13, "Service panicked")));
+                                    st.terminal = Some(Err(RpcError::new(13, "Service panicked")));
                                 }
                                 st.input.clear();
                                 st.input_waker = None;
@@ -960,11 +959,7 @@ impl Router {
                             if st.cancelled.is_some() {
                                 return Poll::Ready(None);
                             }
-                            if !st
-                                .cancel_wakers
-                                .iter()
-                                .any(|w| w.will_wake(cx.waker()))
-                            {
+                            if !st.cancel_wakers.iter().any(|w| w.will_wake(cx.waker())) {
                                 st.cancel_wakers.push(cx.waker().clone());
                             }
                         }
@@ -973,9 +968,7 @@ impl Router {
                         })) {
                             Ok(Poll::Ready(res)) => Poll::Ready(Some(res)),
                             Ok(Poll::Pending) => Poll::Pending,
-                            Err(_) => {
-                                Poll::Ready(Some(Err(RpcError::new(13, "Service panicked"))))
-                            }
+                            Err(_) => Poll::Ready(Some(Err(RpcError::new(13, "Service panicked")))),
                         }
                     })
                     .await;
@@ -1273,7 +1266,9 @@ mod tests {
         let (call, task) = router.open("/test/SyncPanic", Some((false, false)), None, Vec::new());
         assert!(task.is_none());
         match tokio_free_ready(call.next_event()) {
-            RouterEvent::Terminal { result: Err(err), .. } => assert_eq!(err.code, 13),
+            RouterEvent::Terminal {
+                result: Err(err), ..
+            } => assert_eq!(err.code, 13),
             other => panic!("expected INTERNAL terminal from sync panic, got {other:?}"),
         }
 
@@ -1284,7 +1279,9 @@ mod tests {
         // Drain queued message then observe INTERNAL(13) from drop panic (never hangs).
         let _ = tokio_free_ready(call.next_event());
         match tokio_free_ready(call.next_event()) {
-            RouterEvent::Terminal { result: Err(err), .. } => assert_eq!(err.code, 13),
+            RouterEvent::Terminal {
+                result: Err(err), ..
+            } => assert_eq!(err.code, 13),
             other => panic!("expected INTERNAL terminal from drop panic, got {other:?}"),
         }
     }

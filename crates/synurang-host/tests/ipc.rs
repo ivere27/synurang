@@ -16,8 +16,8 @@ use synurang_host::{
             decode_terminal, read_frame, write_frame, Frame, FrameReader, KIND_HELLO,
             KIND_HELLO_ACK, KIND_MESSAGE, KIND_TERMINAL, MAX_FRAME_PAYLOAD,
         },
-        HandshakeDecision, IpcClient, IpcClientOptions, IpcEndpoint, IpcServer,
-        IpcServerOptions, ShutdownHandle,
+        HandshakeDecision, IpcClient, IpcClientOptions, IpcEndpoint, IpcServer, IpcServerOptions,
+        ShutdownHandle,
     },
     CallOptions, CallStream, CancellationToken, Method, Transport,
 };
@@ -315,9 +315,13 @@ async fn ipc_works_over_unix_socket_and_tcp_n_to_1() {
     let router = build_test_router();
 
     // A. TCP endpoint (network-ready, same protocol!)
-    let tcp_srv = IpcServer::bind("tcp://127.0.0.1:0", router.clone(), IpcServerOptions::default())
-        .await
-        .unwrap();
+    let tcp_srv = IpcServer::bind(
+        "tcp://127.0.0.1:0",
+        router.clone(),
+        IpcServerOptions::default(),
+    )
+    .await
+    .unwrap();
     let tcp_ep = tcp_srv.local_endpoint().to_string();
     let tcp_sd = tcp_srv.shutdown_handle();
     let tcp_task = tokio::spawn(async move { tcp_srv.serve().await });
@@ -394,14 +398,10 @@ async fn ipc_works_over_windows_named_pipe_and_early_exit() {
     run_suite(&c2).await;
 
     // Early-exit child detection on Windows named pipe spawn.
-    let err = IpcClient::spawn(
-        "cmd.exe",
-        &["/C", "exit", "0"],
-        IpcClientOptions::default(),
-    )
-    .await
-    .err()
-    .expect("expected early child exit error");
+    let err = IpcClient::spawn("cmd.exe", &["/C", "exit", "0"], IpcClientOptions::default())
+        .await
+        .err()
+        .expect("expected early child exit error");
     assert_eq!(err.code, 14);
 
     // Graceful drain lets in-flight wait complete while rejecting new calls.
@@ -739,7 +739,9 @@ async fn wire_incremental_frame_reader_partial_and_cancelled_reads() {
     partial.extend_from_slice(&[1, 2, 3, 4]);
     writer.write_all(&partial).await.unwrap();
     drop(writer);
-    let err = read_frame(&mut reader, MAX_FRAME_PAYLOAD).await.unwrap_err();
+    let err = read_frame(&mut reader, MAX_FRAME_PAYLOAD)
+        .await
+        .unwrap_err();
     assert_eq!(err.code, 14);
 }
 
@@ -1288,7 +1290,11 @@ async fn ipc_unix_spawn_and_serve_child() {
     let exe = std::env::current_exe().unwrap();
     let mut proc = IpcClient::spawn(
         &exe,
-        &["--exact", "ipc_unix_spawn_and_serve_child", "--test-threads=1"],
+        &[
+            "--exact",
+            "ipc_unix_spawn_and_serve_child",
+            "--test-threads=1",
+        ],
         IpcClientOptions::default(),
     )
     .await
@@ -1334,7 +1340,9 @@ async fn ipc_large_vectored_frames_and_batched_concurrent_unaries() {
         .unwrap();
 
     // 1. Large payload > 64 KiB (exercises vectored IoSlice writes + progressive FrameReader)
-    let big: Vec<u8> = (0..(300 * 1024)).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+    let big: Vec<u8> = (0..(300 * 1024))
+        .map(|i| ((i * 31 + 7) & 0xff) as u8)
+        .collect();
     let got = client
         .unary("/synurang.test.Calls/RawEcho", &big, Default::default())
         .await

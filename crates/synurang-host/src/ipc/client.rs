@@ -413,8 +413,7 @@ impl IpcClient {
     }
 
     pub fn close(&self) {
-        self.inner
-            .fail_all(RpcError::new(14, "IPC client closed"));
+        self.inner.fail_all(RpcError::new(14, "IPC client closed"));
     }
 }
 
@@ -446,7 +445,15 @@ impl Drop for IpcCallInner {
             st.closed = true;
             send
         };
-        if should_cancel && self.client.calls.lock().unwrap().remove(&self.call_id).is_some() {
+        if should_cancel
+            && self
+                .client
+                .calls
+                .lock()
+                .unwrap()
+                .remove(&self.call_id)
+                .is_some()
+        {
             self.client.send_cancel(Frame::cancel(self.call_id, 1));
         }
     }

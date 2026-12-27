@@ -32,29 +32,29 @@
 //! # }
 //! ```
 
-#[cfg(any(feature = "module", feature = "ipc"))]
-pub mod transport;
-#[cfg(feature = "module")]
-pub mod module;
 #[cfg(feature = "ipc")]
 pub mod ipc;
+#[cfg(feature = "module")]
+pub mod module;
 #[cfg(feature = "plugin")]
 mod plugin;
-
 #[cfg(any(feature = "module", feature = "ipc"))]
-pub use transport::{
-    CallOptions, CallStream, CancellationToken, Metadata, Method, ModuleCallOptions, ModuleMethod,
-    RpcError, RpcResult, Transport, TypedCall, TypedReceiver,
-};
-#[cfg(feature = "module")]
-pub use module::{ModuleCall, ModuleHost, ModuleOptions};
+pub mod transport;
+
 #[cfg(feature = "ipc")]
 pub use ipc::{
     HandshakeDecision, HandshakeHandler, HandshakeInfo, IpcCall, IpcClient, IpcClientOptions,
     IpcEndpoint, IpcListener, IpcProcess, IpcServer, IpcServerOptions, ShutdownHandle,
 };
+#[cfg(feature = "module")]
+pub use module::{ModuleCall, ModuleHost, ModuleOptions};
 #[cfg(feature = "plugin")]
 pub use plugin::{PluginHost, PluginStream};
+#[cfg(any(feature = "module", feature = "ipc"))]
+pub use transport::{
+    CallOptions, CallStream, CancellationToken, Metadata, Method, ModuleCallOptions, ModuleMethod,
+    RpcError, RpcResult, Transport, TypedCall, TypedReceiver,
+};
 
 use thiserror::Error;
 

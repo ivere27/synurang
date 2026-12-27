@@ -164,8 +164,21 @@ fn generate_c_files(
 
 fn validate_capabilities(lang: &str, mode: &str, target: &str) -> Result<(), String> {
     let modes: &[&str] = match lang {
-        "go" => &["default", "plugin_server", "plugin_client", "module", "client"],
-        "rust" => &["default", "plugin_server", "native", "wasm", "module", "client"],
+        "go" => &[
+            "default",
+            "plugin_server",
+            "plugin_client",
+            "module",
+            "client",
+        ],
+        "rust" => &[
+            "default",
+            "plugin_server",
+            "native",
+            "wasm",
+            "module",
+            "client",
+        ],
         "cpp" => &["default", "plugin_server", "lite", "module"],
         "c" => &["default", "native", "activex", "lite", "module"],
         "dart" | "java" => &["default", "client"],

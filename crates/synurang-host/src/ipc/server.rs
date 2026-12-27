@@ -165,12 +165,10 @@ impl ConnectionBuffer {
             if next > self.limit {
                 return None;
             }
-            match self.used.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
                 Ok(_) => {
                     return Some(BufferedBytes {
                         buf: Arc::clone(self),
@@ -644,8 +642,7 @@ pub async fn serve_stream<S: AsyncStream>(
                 let shape = open
                     .has_shape
                     .then_some((open.request_stream, open.response_stream));
-                let (call, task) =
-                    router.open(&open.path, shape, open.timeout_ms, open.metadata);
+                let (call, task) = router.open(&open.path, shape, open.timeout_ms, open.metadata);
                 let call = Arc::new(call);
                 let (in_tx, mut in_rx) = mpsc::unbounded_channel::<InboundCmd>();
                 active_calls.lock().unwrap().insert(
@@ -730,8 +727,13 @@ pub async fn serve_stream<S: AsyncStream>(
                                         bytes.len()
                                     );
                                     let details = RpcError::encode_core_error(8, 0, &msg);
-                                    let term =
-                                        build_terminal_frame(call_id, 8, &details, &[], max_payload);
+                                    let term = build_terminal_frame(
+                                        call_id,
+                                        8,
+                                        &details,
+                                        &[],
+                                        max_payload,
+                                    );
                                     {
                                         let mut map = map_ref.lock().unwrap();
                                         if map
@@ -741,8 +743,13 @@ pub async fn serve_stream<S: AsyncStream>(
                                             map.remove(&call_id);
                                         }
                                     }
-                                    send_call_terminal(&otx, term, &call_shutdown, &call_conn_cancel)
-                                        .await;
+                                    send_call_terminal(
+                                        &otx,
+                                        term,
+                                        &call_shutdown,
+                                        &call_conn_cancel,
+                                    )
+                                    .await;
                                     break;
                                 }
                                 let sent = tokio::select! {
@@ -758,9 +765,13 @@ pub async fn serve_stream<S: AsyncStream>(
                             }
                             RouterEvent::Terminal { result, trailers } => {
                                 let frame = match result {
-                                    Ok(()) => {
-                                        build_terminal_frame(call_id, 0, &[], &trailers, max_payload)
-                                    }
+                                    Ok(()) => build_terminal_frame(
+                                        call_id,
+                                        0,
+                                        &[],
+                                        &trailers,
+                                        max_payload,
+                                    ),
                                     Err(err) => {
                                         let code = if (1..=16).contains(&err.code) {
                                             err.code as u8
@@ -768,18 +779,17 @@ pub async fn serve_stream<S: AsyncStream>(
                                             2
                                         };
                                         let encoded_fallback;
-                                        let details: &[u8] = if err.details.is_empty()
-                                            && !err.message.is_empty()
-                                        {
-                                            encoded_fallback = RpcError::encode_core_error(
-                                                i32::from(code),
-                                                0,
-                                                &err.message,
-                                            );
-                                            &encoded_fallback
-                                        } else {
-                                            &err.details
-                                        };
+                                        let details: &[u8] =
+                                            if err.details.is_empty() && !err.message.is_empty() {
+                                                encoded_fallback = RpcError::encode_core_error(
+                                                    i32::from(code),
+                                                    0,
+                                                    &err.message,
+                                                );
+                                                &encoded_fallback
+                                            } else {
+                                                &err.details
+                                            };
                                         build_terminal_frame(
                                             call_id,
                                             code,

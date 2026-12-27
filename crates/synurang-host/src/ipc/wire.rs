@@ -94,10 +94,10 @@ fn encode_metadata(out: &mut Vec<u8>, meta: &[(String, Vec<u8>)]) -> RpcResult<(
         .map_err(|_| RpcError::new(3, "Metadata entry count exceeds u16"))?;
     out.extend_from_slice(&count.to_be_bytes());
     for (k, v) in meta {
-        let klen = u16::try_from(k.len())
-            .map_err(|_| RpcError::new(3, "Metadata key exceeds u16"))?;
-        let vlen = u32::try_from(v.len())
-            .map_err(|_| RpcError::new(3, "Metadata value exceeds u32"))?;
+        let klen =
+            u16::try_from(k.len()).map_err(|_| RpcError::new(3, "Metadata key exceeds u16"))?;
+        let vlen =
+            u32::try_from(v.len()).map_err(|_| RpcError::new(3, "Metadata value exceeds u32"))?;
         out.extend_from_slice(&klen.to_be_bytes());
         out.extend_from_slice(k.as_bytes());
         out.extend_from_slice(&vlen.to_be_bytes());
@@ -156,11 +156,7 @@ impl Frame {
         })
     }
 
-    pub fn hello_ack(
-        status: u8,
-        message: &str,
-        metadata: &[(String, Vec<u8>)],
-    ) -> RpcResult<Self> {
+    pub fn hello_ack(status: u8, message: &str, metadata: &[(String, Vec<u8>)]) -> RpcResult<Self> {
         let mlen = u16::try_from(message.len())
             .map_err(|_| RpcError::new(3, "HelloAck message exceeds u16"))?;
         let mut payload = Vec::with_capacity(5 + message.len());
@@ -379,7 +375,11 @@ pub fn decode_goaway(payload: &[u8]) -> RpcResult<GoAwayPayload> {
     Ok(GoAwayPayload { reason, message })
 }
 
-async fn write_all_vectored_pair<W>(writer: &mut W, first: &[u8], second: &[u8]) -> std::io::Result<()>
+async fn write_all_vectored_pair<W>(
+    writer: &mut W,
+    first: &[u8],
+    second: &[u8],
+) -> std::io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
@@ -392,7 +392,10 @@ where
     let mut b_off = 0usize;
     while a_off < first.len() || b_off < second.len() {
         let n = if a_off < first.len() && b_off < second.len() {
-            let slices = [IoSlice::new(&first[a_off..]), IoSlice::new(&second[b_off..])];
+            let slices = [
+                IoSlice::new(&first[a_off..]),
+                IoSlice::new(&second[b_off..]),
+            ];
             writer.write_vectored(&slices).await?
         } else if a_off < first.len() {
             writer.write(&first[a_off..]).await?

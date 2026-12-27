@@ -453,11 +453,7 @@ impl ModuleHost {
         Ok(Self { client })
     }
 
-    pub async fn open(
-        &self,
-        method: Method,
-        options: CallOptions,
-    ) -> RpcResult<ModuleCall> {
+    pub async fn open(&self, method: Method, options: CallOptions) -> RpcResult<ModuleCall> {
         if self.client.control.closing.load(Ordering::Acquire) {
             return Err(RpcError::status(14));
         }
@@ -504,9 +500,7 @@ impl ModuleHost {
         request: &[u8],
         options: CallOptions,
     ) -> RpcResult<Vec<u8>> {
-        let call = self
-            .open(Method::new(path, false, false), options)
-            .await?;
+        let call = self.open(Method::new(path, false, false), options).await?;
         let result = async {
             match call.send(request).await {
                 Ok(()) => {}
@@ -530,9 +524,7 @@ impl ModuleHost {
         request: &[u8],
         options: CallOptions,
     ) -> RpcResult<ModuleCall> {
-        let call = self
-            .open(Method::new(path, false, true), options)
-            .await?;
+        let call = self.open(Method::new(path, false, true), options).await?;
         if let Err(error) = async {
             match call.send(request).await {
                 Ok(()) => {}
@@ -561,9 +553,7 @@ impl ModuleHost {
     where
         S: Stream<Item = Vec<u8>>,
     {
-        let call = self
-            .open(Method::new(path, true, false), options)
-            .await?;
+        let call = self.open(Method::new(path, true, false), options).await?;
         let sending = async {
             futures_util::pin_mut!(requests);
             while let Some(request) = requests.next().await {
@@ -589,8 +579,7 @@ impl ModuleHost {
         path: impl Into<String>,
         options: CallOptions,
     ) -> RpcResult<ModuleCall> {
-        self.open(Method::new(path, true, true), options)
-            .await
+        self.open(Method::new(path, true, true), options).await
     }
 
     /// Cancels active calls and waits until foreign producer cleanup is complete.

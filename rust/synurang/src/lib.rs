@@ -38,7 +38,7 @@ struct AllocInfo {
 unsafe impl Send for AllocInfo {}
 
 /// Thread-safe registry for tracking allocations
-static ALLOC_REGISTRY: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, AllocInfo>>> = 
+static ALLOC_REGISTRY: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, AllocInfo>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
 impl FfiData {
@@ -46,17 +46,17 @@ impl FfiData {
         let len = v.len() as i64;
         let cap = v.capacity();
         let v_len = v.len();
-        
+
         let ptr = v.leak().as_mut_ptr();
-        
+
         // Register for later deallocation
         if let Ok(mut registry) = ALLOC_REGISTRY.lock() {
             registry.insert(ptr as usize, AllocInfo { len: v_len, cap });
         }
-        
-        FfiData { 
-            data: ptr as *mut c_void, 
-            len 
+
+        FfiData {
+            data: ptr as *mut c_void,
+            len,
         }
     }
 
@@ -88,7 +88,7 @@ pub trait GeneratedService: Send + Sync {
 }
 
 /// Global service registry for FFI dispatch
-static SERVICE: std::sync::LazyLock<Mutex<Option<Box<dyn GeneratedService>>>> = 
+static SERVICE: std::sync::LazyLock<Mutex<Option<Box<dyn GeneratedService>>>> =
     std::sync::LazyLock::new(|| Mutex::new(None));
 
 /// Register a service implementation for FFI dispatch
@@ -126,11 +126,7 @@ pub extern "C" fn StopGrpcServer() -> i32 {
 // =============================================================================
 
 #[no_mangle]
-pub extern "C" fn InvokeBackend(
-    method: *const c_char,
-    data: *const c_void,
-    len: i64,
-) -> FfiData {
+pub extern "C" fn InvokeBackend(method: *const c_char, data: *const c_void, len: i64) -> FfiData {
     // Zero-copy request: create view of Dart's memory
     let method_str = unsafe { c_str_to_str(method) };
     let data_slice = if data.is_null() || len <= 0 {
@@ -206,27 +202,31 @@ pub extern "C" fn RegisterStreamCallback(_callback: *const c_void) {
 }
 
 #[no_mangle]
-pub extern "C" fn InvokeBackendServerStream(_method: *const c_char, _data: *const c_void, _len: i64) -> i64 { 
+pub extern "C" fn InvokeBackendServerStream(
+    _method: *const c_char,
+    _data: *const c_void,
+    _len: i64,
+) -> i64 {
     // TODO: Implement server streaming
-    -1 
+    -1
 }
 
 #[no_mangle]
-pub extern "C" fn InvokeBackendClientStream(_method: *const c_char) -> i64 { 
+pub extern "C" fn InvokeBackendClientStream(_method: *const c_char) -> i64 {
     // TODO: Implement client streaming
-    -1 
+    -1
 }
 
 #[no_mangle]
-pub extern "C" fn InvokeBackendBidiStream(_method: *const c_char) -> i64 { 
+pub extern "C" fn InvokeBackendBidiStream(_method: *const c_char) -> i64 {
     // TODO: Implement bidirectional streaming
-    -1 
+    -1
 }
 
 #[no_mangle]
-pub extern "C" fn SendStreamData(_stream_id: i64, _data: *const c_void, _len: i64) -> i32 { 
+pub extern "C" fn SendStreamData(_stream_id: i64, _data: *const c_void, _len: i64) -> i32 {
     // TODO: Implement stream data sending
-    0 
+    0
 }
 
 #[no_mangle]
@@ -250,21 +250,27 @@ pub extern "C" fn StreamReady(_stream_id: i64) {
 // =============================================================================
 
 #[no_mangle]
-pub extern "C" fn CacheGet(_store: *const c_char, _key: *const c_char) -> FfiData { 
-    FfiData::empty() 
+pub extern "C" fn CacheGet(_store: *const c_char, _key: *const c_char) -> FfiData {
+    FfiData::empty()
 }
 
 #[no_mangle]
-pub extern "C" fn CachePut(_store: *const c_char, _key: *const c_char, _data: *const c_void, _len: i64, _ttl: i64) -> i32 { 
-    0 
+pub extern "C" fn CachePut(
+    _store: *const c_char,
+    _key: *const c_char,
+    _data: *const c_void,
+    _len: i64,
+    _ttl: i64,
+) -> i32 {
+    0
 }
 
 #[no_mangle]
-pub extern "C" fn CacheContains(_store: *const c_char, _key: *const c_char) -> i32 { 
-    0 
+pub extern "C" fn CacheContains(_store: *const c_char, _key: *const c_char) -> i32 {
+    0
 }
 
 #[no_mangle]
-pub extern "C" fn CacheDelete(_store: *const c_char, _key: *const c_char) -> i32 { 
-    0 
+pub extern "C" fn CacheDelete(_store: *const c_char, _key: *const c_char) -> i32 {
+    0
 }

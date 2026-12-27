@@ -99,8 +99,22 @@ fn build_router() -> Arc<synurang_call::Router> {
 async fn run_client_suite<T: Transport>(transport: T) {
     let client = CallsClient::new(transport.clone());
 
-    assert_eq!(client.unary(Value { value: 0 }, Default::default()).await.unwrap().value, 0);
-    assert_eq!(client.unary(Value { value: 42 }, Default::default()).await.unwrap().value, 42);
+    assert_eq!(
+        client
+            .unary(Value { value: 0 }, Default::default())
+            .await
+            .unwrap()
+            .value,
+        0
+    );
+    assert_eq!(
+        client
+            .unary(Value { value: 42 }, Default::default())
+            .await
+            .unwrap()
+            .value,
+        42
+    );
 
     // Metadata + binary -bin metadata -> trailer echo
     {
@@ -116,7 +130,9 @@ async fn run_client_suite<T: Transport>(transport: T) {
             .unwrap();
         use prost::Message;
         use synurang_host::CallStream;
-        call.send(&Value { value: 7 }.encode_to_vec()).await.unwrap();
+        call.send(&Value { value: 7 }.encode_to_vec())
+            .await
+            .unwrap();
         call.half_close().await.unwrap();
         let resp = Value::decode(call.recv().await.unwrap().unwrap().as_slice()).unwrap();
         assert_eq!(resp.value, 7);
@@ -132,13 +148,19 @@ async fn run_client_suite<T: Transport>(transport: T) {
     }
 
     // Server stream
-    let rx = client.server(Value { value: 12 }, Default::default()).await.unwrap();
+    let rx = client
+        .server(Value { value: 12 }, Default::default())
+        .await
+        .unwrap();
     let got: Vec<i32> = rx.responses().map(|r| r.unwrap().value).collect().await;
     assert_eq!(got, (0..12).collect::<Vec<_>>());
 
     // Client stream + early finish
     let sum = client
-        .client(stream::iter((0..10).map(|value| Value { value })), Default::default())
+        .client(
+            stream::iter((0..10).map(|value| Value { value })),
+            Default::default(),
+        )
         .await
         .unwrap();
     assert_eq!(sum.value, 45);
@@ -165,17 +187,28 @@ async fn run_client_suite<T: Transport>(transport: T) {
     // Concurrent unary
     let outs = futures_util::future::join_all((0..16).map(|value| {
         let c = client.clone();
-        async move { c.unary(Value { value }, Default::default()).await.unwrap().value }
+        async move {
+            c.unary(Value { value }, Default::default())
+                .await
+                .unwrap()
+                .value
+        }
     }))
     .await;
     assert_eq!(outs, (0..16).collect::<Vec<_>>());
 
     // Errors, unknown method, cancel, timeout
-    let err = client.fail(Value { value: 0 }, Default::default()).await.unwrap_err();
+    let err = client
+        .fail(Value { value: 0 }, Default::default())
+        .await
+        .unwrap_err();
     assert_eq!(err.code, 7);
     assert!(!err.details.is_empty());
 
-    let err = client.unary(Value { value: -1 }, Default::default()).await.unwrap_err();
+    let err = client
+        .unary(Value { value: -1 }, Default::default())
+        .await
+        .unwrap_err();
     assert_eq!(err.code, 7);
 
     let err = transport
@@ -188,11 +221,17 @@ async fn run_client_suite<T: Transport>(transport: T) {
         .unwrap_err();
     assert_eq!(err.code, 7);
 
-    let err = transport.unary("/unknown.Svc/X", &[], Default::default()).await.unwrap_err();
+    let err = transport
+        .unary("/unknown.Svc/X", &[], Default::default())
+        .await
+        .unwrap_err();
     assert_eq!(err.code, 12);
 
     let err = client
-        .wait(Value { value: 0 }, CallOptions::default().with_timeout(Duration::from_millis(40)))
+        .wait(
+            Value { value: 0 },
+            CallOptions::default().with_timeout(Duration::from_millis(40)),
+        )
         .await
         .unwrap_err();
     assert_eq!(err.code, 4);
@@ -204,7 +243,10 @@ async fn run_client_suite<T: Transport>(transport: T) {
         t2.cancel();
     });
     let err = client
-        .wait(Value { value: 0 }, CallOptions::default().with_cancellation(tok))
+        .wait(
+            Value { value: 0 },
+            CallOptions::default().with_cancellation(tok),
+        )
         .await
         .unwrap_err();
     assert_eq!(err.code, 1);
@@ -224,10 +266,9 @@ async fn main() {
             tokio::spawn(async move {
                 #[cfg(unix)]
                 {
-                    let mut sig = tokio::signal::unix::signal(
-                        tokio::signal::unix::SignalKind::terminate(),
-                    )
-                    .unwrap();
+                    let mut sig =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                            .unwrap();
                     tokio::select! {
                         _ = tokio::signal::ctrl_c() => {}
                         _ = sig.recv() => {}

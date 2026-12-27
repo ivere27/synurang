@@ -359,10 +359,7 @@ fn create_owner_only_pipe(
         bInheritHandle: BOOL(0),
     };
     unsafe {
-        opts.create_with_security_attributes_raw(
-            name,
-            (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
-        )
+        opts.create_with_security_attributes_raw(name, (&mut sa as *mut SECURITY_ATTRIBUTES).cast())
     }
 }
 
@@ -384,7 +381,10 @@ fn random_pipe_hex() -> RpcResult<String> {
     if status.0 < 0 {
         return Err(RpcError::new(
             14,
-            format!("BCryptGenRandom failed: NTSTATUS(0x{:08x})", status.0 as u32),
+            format!(
+                "BCryptGenRandom failed: NTSTATUS(0x{:08x})",
+                status.0 as u32
+            ),
         ));
     }
     let mut hex = String::with_capacity(32);
@@ -481,10 +481,7 @@ impl BoxedStream {
         }
     }
 
-    fn with_shutdown_hook<S: AsyncStream>(
-        stream: S,
-        hook: Arc<dyn Fn() + Send + Sync>,
-    ) -> Self {
+    fn with_shutdown_hook<S: AsyncStream>(stream: S, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
         Self {
             inner: Box::pin(stream),
             shutdown_hook: Some(hook),
@@ -655,7 +652,10 @@ impl IpcListener {
                 if let Some(parent) = path.parent() {
                     if !parent.as_os_str().is_empty() {
                         std::fs::create_dir_all(parent).map_err(|e| {
-                            RpcError::new(14, format!("Create socket dir {}: {e}", parent.display()))
+                            RpcError::new(
+                                14,
+                                format!("Create socket dir {}: {e}", parent.display()),
+                            )
                         })?;
                     }
                 }
@@ -1107,10 +1107,7 @@ mod windows_pipe_tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let name = format!(
-            r"\\.\pipe\synurang-gap-test-{}-{nanos}",
-            std::process::id()
-        );
+        let name = format!(r"\\.\pipe\synurang-gap-test-{}-{nanos}", std::process::id());
         let mut listener = IpcListener::bind(&IpcEndpoint::Pipe(name.clone()))
             .await
             .unwrap();
