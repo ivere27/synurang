@@ -90,7 +90,11 @@ struct State {
     input_waker: Option<Waker>,
     output_wakers: Vec<Waker>,
     cancel_wakers: Vec<Waker>,
+    caller_read_waker: Option<Waker>,
+    caller_write_waker: Option<Waker>,
     timeout_ms: Option<u64>,
+    metadata: Vec<(String, Vec<u8>)>,
+    trailers: Vec<(String, Vec<u8>)>,
 }
 struct Shared {
     state: Mutex<State>,
@@ -120,7 +124,7 @@ impl Notification {
 impl Drop for Shared {
     fn drop(&mut self) {
         let mut notification = self.notification.0.lock().unwrap();
-        notification.live -= 1;
+        notification.live = notification.live.saturating_sub(1);
         notification.wake();
     }
 }
@@ -134,11 +138,7 @@ impl Wake for Shared {
     }
 }
 impl Shared {
-    fn stop(&self, error: RpcError) {
-        let mut state = self.state.lock().unwrap();
-        if state.cancelled.is_some() {
-            return;
-        }
+    fn stop_locked(&self, state: &mut State, error: RpcError) {
         state.cancelled = Some(error.clone());
         state.terminal = Some(Err(error));
         state.input.clear();
@@ -152,7 +152,29 @@ impl Shared {
         for waker in state.cancel_wakers.drain(..) {
             waker.wake();
         }
+        if let Some(waker) = state.caller_read_waker.take() {
+            waker.wake();
+        }
+        if let Some(waker) = state.caller_write_waker.take() {
+            waker.wake();
+        }
         self.notification.wake();
+    }
+
+    fn stop(&self, error: RpcError) {
+        let mut state = self.state.lock().unwrap();
+        if state.cancelled.is_some() {
+            return;
+        }
+        self.stop_locked(&mut state, error);
+    }
+
+    fn stop_if_active(&self, error: RpcError) {
+        let mut state = self.state.lock().unwrap();
+        if state.cancelled.is_some() || state.terminal.is_some() {
+            return;
+        }
+        self.stop_locked(&mut state, error);
     }
 }
 
@@ -163,6 +185,27 @@ pub struct Context {
 impl Context {
     pub fn timeout_ms(&self) -> Option<u64> {
         self.shared.state.lock().unwrap().timeout_ms
+    }
+    pub fn metadata(&self) -> Vec<(String, Vec<u8>)> {
+        self.shared.state.lock().unwrap().metadata.clone()
+    }
+    pub fn metadata_value(&self, key: &str) -> Option<Vec<u8>> {
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .metadata
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+    }
+    pub fn set_trailer(&self, key: impl Into<String>, value: impl Into<Vec<u8>>) {
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .trailers
+            .push((key.into(), value.into()));
     }
     pub fn is_cancelled(&self) -> bool {
         self.shared.state.lock().unwrap().cancelled.is_some()
@@ -208,6 +251,9 @@ impl<T> Receiver<T> {
                 return Poll::Ready(Err(error.clone()));
             }
             if let Some(data) = state.input.pop_front() {
+                if let Some(waker) = state.caller_write_waker.take() {
+                    waker.wake();
+                }
                 self.shared.notification.wake();
                 return Poll::Ready(Ok(Some(data)));
             }
@@ -271,6 +317,9 @@ impl<T> Sender<T> {
                 return Poll::Pending;
             }
             state.output.push_back(data.take().unwrap());
+            if let Some(waker) = state.caller_read_waker.take() {
+                waker.wake();
+            }
             self.shared.notification.wake();
             Poll::Ready(Ok(()))
         })
@@ -306,7 +355,9 @@ impl Call {
         self.shared.stop(error);
         // Rust async cancellation drops the future. Outstanding platform work
         // must release its Context/Sender and task wakers before module unload.
-        self.future = None;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.future = None;
+        }));
     }
 }
 pub struct Instance {
@@ -388,7 +439,11 @@ impl Instance {
                 input_waker: None,
                 output_wakers: Vec::new(),
                 cancel_wakers: Vec::new(),
+                caller_read_waker: None,
+                caller_write_waker: None,
                 timeout_ms,
+                metadata: Vec::new(),
+                trailers: Vec::new(),
             }),
         });
         let mut call = Call {
@@ -408,19 +463,24 @@ impl Instance {
             } else if timeout_ms == Some(0) {
                 call.cancel(RpcError::new(4, "Deadline exceeded"));
             } else {
-                call.future = Some((method.handler)(
-                    Context {
-                        shared: shared.clone(),
-                    },
-                    Receiver {
-                        shared: shared.clone(),
-                        marker: std::marker::PhantomData,
-                    },
-                    Sender {
-                        shared,
-                        marker: std::marker::PhantomData,
-                    },
-                ));
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    (method.handler)(
+                        Context {
+                            shared: shared.clone(),
+                        },
+                        Receiver {
+                            shared: shared.clone(),
+                            marker: std::marker::PhantomData,
+                        },
+                        Sender {
+                            shared,
+                            marker: std::marker::PhantomData,
+                        },
+                    )
+                })) {
+                    Ok(fut) => call.future = Some(fut),
+                    Err(_) => call.cancel(RpcError::new(13, "Service panicked")),
+                }
             }
         } else {
             call.cancel(RpcError::new(12, "Unknown RPC method"));
@@ -507,8 +567,15 @@ impl Instance {
                 Ok(result) => result,
                 Err(_) => Poll::Ready(Err(RpcError::new(13, "Service panicked"))),
             };
-            if let Poll::Ready(result) = result {
-                call.future = None;
+            if let Poll::Ready(mut result) = result {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    call.future = None;
+                }))
+                .is_err()
+                    && result.is_ok()
+                {
+                    result = Err(RpcError::new(13, "Service panicked"));
+                }
                 let mut state = call.shared.state.lock().unwrap();
                 state.terminal = Some(result);
                 state.input.clear();
@@ -517,6 +584,12 @@ impl Instance {
                     waker.wake();
                 }
                 for waker in state.cancel_wakers.drain(..) {
+                    waker.wake();
+                }
+                if let Some(waker) = state.caller_read_waker.take() {
+                    waker.wake();
+                }
+                if let Some(waker) = state.caller_write_waker.take() {
                     waker.wake();
                 }
                 self.notification.wake();
@@ -542,6 +615,396 @@ impl Instance {
         }
         notification.callback = None;
         true
+    }
+
+    /// Converts a registered [`Instance`] (before serving calls) into a `Send + Sync`
+    /// async [`Router`] suitable for native executors such as IPC, TCP, or gRPC servers.
+    pub fn into_router(self) -> Router {
+        Router {
+            methods: self.methods,
+            capacity_in: self.capacity_in,
+            capacity_out: self.capacity_out,
+        }
+    }
+}
+
+/// Output event yielded by [`AsyncCall::next_event`].
+#[derive(Debug)]
+pub enum RouterEvent {
+    Message(Vec<u8>),
+    Terminal {
+        result: Result<()>,
+        trailers: Vec<(String, Vec<u8>)>,
+    },
+}
+
+/// Error returned by [`AsyncCall::send`] when the call is no longer accepting requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestClosed;
+
+/// Async handle to one active RPC opened against a [`Router`].
+pub struct AsyncCall {
+    shared: Arc<Shared>,
+    request_stream: bool,
+    response_stream: bool,
+    sent: Mutex<u64>,
+    received: Mutex<u64>,
+}
+
+impl Drop for AsyncCall {
+    fn drop(&mut self) {
+        self.cancel(1);
+    }
+}
+
+impl AsyncCall {
+    pub fn request_stream(&self) -> bool {
+        self.request_stream
+    }
+
+    pub fn response_stream(&self) -> bool {
+        self.response_stream
+    }
+
+    /// Enqueues one serialized protobuf request, awaiting backpressure if the inbound queue is full.
+    pub async fn send(&self, data: Vec<u8>) -> std::result::Result<(), RequestClosed> {
+        let mut data = Some(data);
+        poll_fn(|cx| {
+            let mut state = self.shared.state.lock().unwrap();
+            if state.terminal.is_some() || state.half_closed {
+                return Poll::Ready(Err(RequestClosed));
+            }
+            let mut sent = self.sent.lock().unwrap();
+            if !self.request_stream && *sent != 0 {
+                drop(sent);
+                drop(state);
+                self.shared
+                    .stop_if_active(RpcError::new(3, "RPC accepts exactly one request"));
+                return Poll::Ready(Err(RequestClosed));
+            }
+            if state.input.len() >= state.capacity_in {
+                state.caller_write_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            state.input.push_back(data.take().unwrap());
+            *sent += 1;
+            if let Some(waker) = state.input_waker.take() {
+                waker.wake();
+            }
+            Poll::Ready(Ok(()))
+        })
+        .await
+    }
+
+    /// Signals that no more request messages will be sent.
+    pub fn half_close(&self) {
+        let mut state = self.shared.state.lock().unwrap();
+        if state.terminal.is_some() || state.half_closed {
+            return;
+        }
+        let sent = *self.sent.lock().unwrap();
+        if !self.request_stream && sent != 1 {
+            drop(state);
+            self.shared
+                .stop_if_active(RpcError::new(3, "RPC requires one request"));
+            return;
+        }
+        state.half_closed = true;
+        if let Some(waker) = state.input_waker.take() {
+            waker.wake();
+        }
+    }
+
+    /// Cancels the call with a gRPC status code (`1..=16`).
+    /// No-op if the call has already produced a terminal status.
+    pub fn cancel(&self, code: i32) {
+        let code = if (1..=16).contains(&code) { code } else { 1 };
+        let msg = if code == 4 {
+            "Deadline exceeded"
+        } else {
+            "Call cancelled"
+        };
+        self.cancel_with_error(RpcError::new(code, msg));
+    }
+
+    /// Cancels the call with an explicit [`RpcError`] if not yet terminated.
+    pub fn cancel_with_error(&self, error: RpcError) {
+        self.shared.stop_if_active(error);
+    }
+
+    /// Awaits the next response message or the final terminal status.
+    pub async fn next_event(&self) -> RouterEvent {
+        poll_fn(|cx| {
+            let mut state = self.shared.state.lock().unwrap();
+            if let Some(data) = state.output.pop_front() {
+                let mut received = self.received.lock().unwrap();
+                *received += 1;
+                if !self.response_stream && *received > 1 {
+                    drop(received);
+                    drop(state);
+                    self.shared
+                        .stop(RpcError::new(13, "RPC produced more than one response"));
+                    state = self.shared.state.lock().unwrap();
+                } else {
+                    for waker in state.output_wakers.drain(..) {
+                        waker.wake();
+                    }
+                    return Poll::Ready(RouterEvent::Message(data));
+                }
+            }
+            if let Some(terminal) = state.terminal.clone() {
+                let received = *self.received.lock().unwrap();
+                let result = match terminal {
+                    Ok(()) if !self.response_stream && received != 1 => {
+                        Err(RpcError::new(13, "RPC completed without a response"))
+                    }
+                    Err(mut err) => {
+                        if !(1..=16).contains(&err.code) {
+                            err = RpcError::new(2, err.message);
+                        }
+                        Err(err)
+                    }
+                    Ok(()) => Ok(()),
+                };
+                let trailers = state.trailers.clone();
+                return Poll::Ready(RouterEvent::Terminal { result, trailers });
+            }
+            state.caller_read_waker = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+/// Executor-agnostic, `Send + Sync` service router built from an [`Instance`].
+///
+/// Allows the exact same `mode=module` service implementation to serve native async
+/// transports (IPC, TCP, TLS, gRPC) without manual polling.
+pub struct Router {
+    methods: HashMap<String, Method>,
+    capacity_in: usize,
+    capacity_out: usize,
+}
+
+impl Default for Router {
+    fn default() -> Self {
+        Self::new(16, 16)
+    }
+}
+
+impl Router {
+    pub fn new(capacity_in: usize, capacity_out: usize) -> Self {
+        Self {
+            methods: HashMap::new(),
+            capacity_in: capacity_in.max(1),
+            capacity_out: capacity_out.max(1),
+        }
+    }
+
+    pub fn register<F>(
+        &mut self,
+        path: &str,
+        request_stream: bool,
+        response_stream: bool,
+        handler: F,
+    ) -> Result<()>
+    where
+        F: Fn(Context, Receiver<Vec<u8>>, Sender<Vec<u8>>) -> BoxFuture<Result<()>>
+            + Service
+            + 'static,
+    {
+        if !path.starts_with('/') || self.methods.contains_key(path) {
+            return Err(RpcError::new(3, "Invalid or duplicate method registration"));
+        }
+        self.methods.insert(
+            path.into(),
+            Method {
+                request_stream,
+                response_stream,
+                handler: Box::new(handler),
+            },
+        );
+        Ok(())
+    }
+
+    /// Looks up method streaming shape `(request_stream, response_stream)`.
+    pub fn method_shape(&self, path: &str) -> Option<(bool, bool)> {
+        self.methods
+            .get(path)
+            .map(|m| (m.request_stream, m.response_stream))
+    }
+
+    /// Opens an RPC call and returns `(AsyncCall, Option<BoxFuture<()>>)`.
+    /// Spawn or drive the returned future (if `Some`) on any async executor (e.g. Tokio).
+    pub fn open(
+        &self,
+        path: &str,
+        shape: Option<(bool, bool)>,
+        timeout_ms: Option<u64>,
+        metadata: Vec<(String, Vec<u8>)>,
+    ) -> (AsyncCall, Option<BoxFuture<()>>) {
+        let method = self.methods.get(path);
+        let request_stream = method.is_some_and(|m| m.request_stream);
+        let response_stream = method.is_some_and(|m| m.response_stream);
+        let notification = Arc::new(Notification(Mutex::new(NotificationState {
+            callback: None,
+            user_data: 0,
+            live: 1,
+        })));
+        let shared = Arc::new(Shared {
+            notification,
+            ready: AtomicBool::new(true),
+            state: Mutex::new(State {
+                input: VecDeque::new(),
+                output: VecDeque::new(),
+                capacity_in: self.capacity_in,
+                capacity_out: self.capacity_out,
+                half_closed: false,
+                cancelled: None,
+                terminal: None,
+                input_waker: None,
+                output_wakers: Vec::new(),
+                cancel_wakers: Vec::new(),
+                caller_read_waker: None,
+                caller_write_waker: None,
+                timeout_ms,
+                metadata,
+                trailers: Vec::new(),
+            }),
+        });
+        let call = AsyncCall {
+            shared: shared.clone(),
+            request_stream,
+            response_stream,
+            sent: Mutex::new(0),
+            received: Mutex::new(0),
+        };
+        let task = match method {
+            None => {
+                shared.stop(RpcError::new(12, "Unknown RPC method"));
+                None
+            }
+            Some(m) if shape.is_some_and(|s| s != (m.request_stream, m.response_stream)) => {
+                shared.stop(RpcError::new(
+                    3,
+                    "RPC cardinality does not match the service",
+                ));
+                None
+            }
+            Some(_) if timeout_ms == Some(0) => {
+                shared.stop(RpcError::new(4, "Deadline exceeded"));
+                None
+            }
+            Some(m) => {
+                let fut = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    (m.handler)(
+                        Context {
+                            shared: shared.clone(),
+                        },
+                        Receiver {
+                            shared: shared.clone(),
+                            marker: std::marker::PhantomData,
+                        },
+                        Sender {
+                            shared: shared.clone(),
+                            marker: std::marker::PhantomData,
+                        },
+                    )
+                })) {
+                    Ok(fut) => fut,
+                    Err(_) => {
+                        shared.stop(RpcError::new(13, "Service panicked"));
+                        return (call, None);
+                    }
+                };
+                let runner = Box::pin(async move {
+                    struct TerminalGuard {
+                        shared: Arc<Shared>,
+                        finished: bool,
+                    }
+                    impl Drop for TerminalGuard {
+                        fn drop(&mut self) {
+                            if !self.finished {
+                                let mut st =
+                                    self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                                if st.terminal.is_none() {
+                                    st.terminal = Some(Err(RpcError::new(13, "Service panicked")));
+                                }
+                                st.input.clear();
+                                st.input_waker = None;
+                                for waker in st.output_wakers.drain(..) {
+                                    waker.wake();
+                                }
+                                for waker in st.cancel_wakers.drain(..) {
+                                    waker.wake();
+                                }
+                                if let Some(waker) = st.caller_read_waker.take() {
+                                    waker.wake();
+                                }
+                                if let Some(waker) = st.caller_write_waker.take() {
+                                    waker.wake();
+                                }
+                            }
+                        }
+                    }
+
+                    let mut guard = TerminalGuard {
+                        shared: shared.clone(),
+                        finished: false,
+                    };
+                    let mut fut = fut;
+                    let mut result = poll_fn(|cx| {
+                        {
+                            let mut st = shared.state.lock().unwrap();
+                            if st.cancelled.is_some() {
+                                return Poll::Ready(None);
+                            }
+                            if !st.cancel_wakers.iter().any(|w| w.will_wake(cx.waker())) {
+                                st.cancel_wakers.push(cx.waker().clone());
+                            }
+                        }
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            fut.as_mut().poll(cx)
+                        })) {
+                            Ok(Poll::Ready(res)) => Poll::Ready(Some(res)),
+                            Ok(Poll::Pending) => Poll::Pending,
+                            Err(_) => Poll::Ready(Some(Err(RpcError::new(13, "Service panicked")))),
+                        }
+                    })
+                    .await;
+                    // Drop the handler future before marking terminal so resources are released,
+                    // catching drop panics so state.terminal is always populated.
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(fut))).is_err()
+                        && (result.is_none() || matches!(result, Some(Ok(()))))
+                    {
+                        result = Some(Err(RpcError::new(13, "Service panicked")));
+                    }
+                    guard.finished = true;
+                    if let Some(res) = result {
+                        let mut st = shared.state.lock().unwrap();
+                        if st.terminal.is_none() {
+                            st.terminal = Some(res);
+                        }
+                        st.input.clear();
+                        st.input_waker = None;
+                        for waker in st.output_wakers.drain(..) {
+                            waker.wake();
+                        }
+                        for waker in st.cancel_wakers.drain(..) {
+                            waker.wake();
+                        }
+                        if let Some(waker) = st.caller_read_waker.take() {
+                            waker.wake();
+                        }
+                        if let Some(waker) = st.caller_write_waker.take() {
+                            waker.wake();
+                        }
+                    }
+                });
+                Some(runner as BoxFuture<()>)
+            }
+        };
+        (call, task)
     }
 }
 
@@ -729,5 +1192,102 @@ mod tests {
             instance.release(id);
             assert!(instance.shutdown());
         }
+    }
+
+    fn poll_to_completion<F: Future + ?Sized>(mut fut: Pin<&mut F>) -> F::Output {
+        let waker = Waker::noop();
+        let mut cx = TaskContext::from_waker(waker);
+        for _ in 0..1024 {
+            if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                return out;
+            }
+        }
+        panic!("future did not complete within poll budget");
+    }
+
+    #[test]
+    fn async_call_cancel_with_error_is_immutable_after_completion() {
+        let mut router = Router::default();
+        router
+            .register("/test/Unary", false, false, |_, mut reqs, resps| {
+                Box::pin(async move {
+                    let req = reqs.recv_bytes().await?.unwrap();
+                    resps.send_bytes(req).await
+                })
+            })
+            .unwrap();
+
+        let (call, task) = router.open("/test/Unary", Some((false, false)), None, Vec::new());
+        let mut task = task.unwrap();
+
+        let send_fut = call.send(vec![9, 8, 7]);
+        tokio_free_ready(send_fut).unwrap();
+        call.half_close();
+        poll_to_completion(task.as_mut());
+
+        // Attempting to cancel after completion must NOT clear output or overwrite Ok(()).
+        call.cancel_with_error(RpcError::new(1, "Late cancel"));
+        call.cancel_with_error(RpcError::new(4, "Late timeout"));
+
+        match tokio_free_ready(call.next_event()) {
+            RouterEvent::Message(bytes) => assert_eq!(bytes, vec![9, 8, 7]),
+            other => panic!("expected response message, got {other:?}"),
+        }
+        match tokio_free_ready(call.next_event()) {
+            RouterEvent::Terminal { result, .. } => assert!(result.is_ok()),
+            other => panic!("expected Ok terminal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn router_catches_sync_handler_panic_and_drop_panic() {
+        struct PanicOnDrop;
+        impl Drop for PanicOnDrop {
+            fn drop(&mut self) {
+                panic!("boom on drop");
+            }
+        }
+
+        let mut router = Router::default();
+        router
+            .register("/test/SyncPanic", false, false, |_, _, _| {
+                panic!("boom synchronously in handler");
+            })
+            .unwrap();
+        router
+            .register("/test/DropPanic", false, false, |_, _, resps| {
+                Box::pin(async move {
+                    let _guard = PanicOnDrop;
+                    resps.send_bytes(vec![1]).await
+                })
+            })
+            .unwrap();
+
+        let (call, task) = router.open("/test/SyncPanic", Some((false, false)), None, Vec::new());
+        assert!(task.is_none());
+        match tokio_free_ready(call.next_event()) {
+            RouterEvent::Terminal {
+                result: Err(err), ..
+            } => assert_eq!(err.code, 13),
+            other => panic!("expected INTERNAL terminal from sync panic, got {other:?}"),
+        }
+
+        let (call, task) = router.open("/test/DropPanic", Some((false, false)), None, Vec::new());
+        let mut task = task.unwrap();
+        poll_to_completion(task.as_mut());
+
+        // Drain queued message then observe INTERNAL(13) from drop panic (never hangs).
+        let _ = tokio_free_ready(call.next_event());
+        match tokio_free_ready(call.next_event()) {
+            RouterEvent::Terminal {
+                result: Err(err), ..
+            } => assert_eq!(err.code, 13),
+            other => panic!("expected INTERNAL terminal from drop panic, got {other:?}"),
+        }
+    }
+
+    fn tokio_free_ready<F: Future>(fut: F) -> F::Output {
+        let mut fut = Box::pin(fut);
+        poll_to_completion(fut.as_mut())
     }
 }

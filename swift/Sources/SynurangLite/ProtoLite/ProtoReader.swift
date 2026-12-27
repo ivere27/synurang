@@ -42,7 +42,10 @@ public struct ProtoReader {
         guard let wire = WireType(rawValue: wireRaw) else {
             throw ProtoReaderError.invalidWireType(wireRaw)
         }
-        return (Int(tag >> 3), wire)
+        guard let fieldNumber = Int(exactly: tag >> 3) else {
+            throw ProtoReaderError.malformedVarint
+        }
+        return (fieldNumber, wire)
     }
 
     /// Reads a varint (1–10 bytes) and returns the raw 64-bit value.
@@ -136,8 +139,10 @@ public struct ProtoReader {
     }
 
     public mutating func readLengthDelimited() throws -> Data {
-        let len = Int(try readVarint())
-        if len < 0 { throw ProtoReaderError.malformedVarint }
+        let raw = try readVarint()
+        guard let len = Int(exactly: raw), len >= 0 else {
+            throw ProtoReaderError.malformedVarint
+        }
         try ensureAvailable(len)
         let start = data.startIndex + position
         let slice = data.subdata(in: start..<(start + len))
@@ -166,8 +171,10 @@ public struct ProtoReader {
             try ensureAvailable(8)
             position += 8
         case .lengthDelimited:
-            let len = Int(try readVarint())
-            if len < 0 { throw ProtoReaderError.malformedVarint }
+            let raw = try readVarint()
+            guard let len = Int(exactly: raw), len >= 0 else {
+                throw ProtoReaderError.malformedVarint
+            }
             try ensureAvailable(len)
             position += len
         case .fixed32:
@@ -180,7 +187,7 @@ public struct ProtoReader {
     }
 
     private func ensureAvailable(_ count: Int) throws {
-        if position + count > data.count {
+        if count < 0 || count > data.count - position {
             throw ProtoReaderError.unexpectedEnd
         }
     }

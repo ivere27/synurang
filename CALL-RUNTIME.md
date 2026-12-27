@@ -34,8 +34,8 @@ worker when the embedding needs a responsive main thread.
 |---|---|---|
 | C | Typed callbacks and dependency-free protobuf codecs | Raw `module_host.h` ABI |
 | C++ | C callback contract, usable from C++ | `module_host.hpp`: RAII, future, blocking and poll APIs |
-| Rust | Typed asynchronous service traits using `synurang-call` | `synurang-host` module feature, Tokio async host |
-| Go | Typed service interface and registration using `pkg/module` | `pkg/call`; standard generated gRPC clients through `pkg/callgrpc` |
+| Rust | Typed asynchronous service traits using `synurang-call` (`Instance` + `Router`) | Typed async `<Service>Client<T: Transport>` (`mode=client`) over `ModuleHost` (FFI) or `IpcClient` (IPC/TCP) |
+| Go | Typed service interface and registration using `pkg/module` | Zero-gRPC `<Service>CallClient` (`mode=client`) over `call.Transport` (FFI or `pkg/ipc`), plus `pkg/callgrpc` client & server adapters |
 | TypeScript | — | Promise, AsyncIterable, interactive duplex; browser/Node |
 | Dart / Flutter | In-process service registration emitted with client mode | Future, Stream, interactive duplex; native/web |
 | Java / Kotlin | — | Java protobuf types, CompletableFuture, optional gRPC channel |

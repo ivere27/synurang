@@ -58,6 +58,20 @@ disposal. The loader shim can still be distributed as a small native library.
 
 For standard gRPC generated clients, reference `Synurang.Call.Grpc` and construct
 their client with `new ModuleCallInvoker(host)`. This adapter supports all four
-method types, cancellation, deadlines, and final status. The local module ABI
-does not carry gRPC headers or credentials. Error bytes use the binary trailer
-`synurang-error-bin`; they are `core.v1.Error`, not a `google.rpc.Status` payload.
+method types, cancellation, deadlines, and final status. Error bytes use the
+binary trailer `synurang-error-bin`; they are `core.v1.Error`, not a
+`google.rpc.Status` payload.
+
+## Lightweight Stream & IPC (`SIPC` v1)
+
+`IpcClient` implements `IModuleTransport` with zero `unsafe` blocks and supports
+`unix://`, `pipe://` (Windows Named Pipes), `tcp://`, and 1:1 `SpawnAsync`:
+
+```csharp
+await using var proc = await IpcClient.SpawnAsync("./child-process");
+// Or: await using var host = await IpcClient.ConnectAsync("unix:///tmp/calls.sock");
+var client = new CallsClient(proc.Client);
+var response = await client.UnaryAsync(request);
+```
+
+See [IPC-RUNTIME.md](../../IPC-RUNTIME.md) for the wire spec and migration guide.

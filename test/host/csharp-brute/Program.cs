@@ -1,7 +1,7 @@
 // C# Host Brute-Force Chaos Test
 //
 // Randomized stress test for C# host loading Go/C++/Rust plugins and
-// TCP process children. Follows the same pattern as JavaHostBruteTest.java.
+// SIPC v1 process children. Follows the same pattern as JavaHostBruteTest.java.
 //
 // Requires: SYNURANG_BRUTE=1
 //
@@ -61,7 +61,6 @@ if (runProcess)
     processRes = RunProcessBrute(totalDuration, phaseDuration, workers);
 
 // Let GC settle before measuring final resources.
-// .NET's SocketsHttpHandler may defer connection cleanup to finalizers.
 GC.Collect();
 GC.WaitForPendingFinalizers();
 GC.Collect();
@@ -216,9 +215,9 @@ BruteResult RunPluginBrute(TimeSpan duration, int numWorkers)
 
 BruteResult RunProcessBrute(TimeSpan totalDur, TimeSpan phaseDur, int numWorkers)
 {
-    string child = ResolvePath("bin/process_child_tcp");
+    string child = ResolvePath(OperatingSystem.IsWindows() ? "bin/process_child.exe" : "bin/process_child");
     if (!File.Exists(child))
-        throw new Exception($"process child not found: {child} (run `make build_process_tcp_child`)");
+        throw new Exception($"process child not found: {child} (run `make build_process_example`)");
 
     var result = new BruteResult();
     var deadline = DateTime.UtcNow + totalDur;
@@ -233,10 +232,10 @@ BruteResult RunProcessBrute(TimeSpan totalDur, TimeSpan phaseDur, int numWorkers
 
         Console.WriteLine();
         Console.WriteLine($">> Process phase round {round}: {child}");
-        var proc = ProcessHost.Start(child);
+        var proc = IpcClient.SpawnAsync(child).GetAwaiter().GetResult();
         try
         {
-            var invoker = proc.Channel.CreateCallInvoker();
+            var invoker = new ModuleCallInvoker(proc.Client);
             var phaseRes = RunPhase(invoker, phase, numWorkers, round * 917L, "process");
             result.Ops += phaseRes.Ops;
             result.Expected += phaseRes.Expected;
@@ -246,7 +245,7 @@ BruteResult RunProcessBrute(TimeSpan totalDur, TimeSpan phaseDur, int numWorkers
         }
         finally
         {
-            proc.Dispose();
+            proc.DisposeAsync().AsTask().GetAwaiter().GetResult();
             GC.Collect();
             GC.WaitForPendingFinalizers();
             GC.Collect();

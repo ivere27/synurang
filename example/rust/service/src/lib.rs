@@ -20,7 +20,9 @@ pub struct GreeterLogic {
 
 impl GreeterLogic {
     pub fn new(source: impl Into<String>) -> Self {
-        Self { source: source.into() }
+        Self {
+            source: source.into(),
+        }
     }
 
     /// Unary RPC logic

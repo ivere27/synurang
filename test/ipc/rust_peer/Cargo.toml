@@ -1,0 +1,15 @@
+[package]
+name = "synurang-ipc-e2e"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+futures-util = "0.3"
+prost = "0.13.5"
+synurang-call = { path = "../../../crates/synurang-call" }
+synurang-host = { path = "../../../crates/synurang-host", default-features = false, features = ["ipc"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+
+[build-dependencies]
+prost-build = "0.13.5"

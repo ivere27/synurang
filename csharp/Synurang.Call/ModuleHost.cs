@@ -11,7 +11,16 @@ public sealed class ModuleRpcException : Exception
     { Code = code; Details = details ?? Array.Empty<byte>(); }
 }
 
-public sealed record ModuleCallOptions(CancellationToken CancellationToken = default, TimeSpan? Timeout = null);
+public readonly record struct IpcMetadataEntry(string Key, byte[] Value)
+{
+    public static IpcMetadataEntry Text(string key, string value) =>
+        new(key, System.Text.Encoding.UTF8.GetBytes(value));
+}
+
+public sealed record ModuleCallOptions(
+    CancellationToken CancellationToken = default,
+    TimeSpan? Timeout = null,
+    IReadOnlyList<IpcMetadataEntry>? Metadata = null);
 
 /// <summary>The peer stopped accepting requests; responses and final status remain readable.</summary>
 public sealed class ModuleRequestClosedException : InvalidOperationException
@@ -25,6 +34,7 @@ public interface IModuleCall : IAsyncDisposable
     Task HalfCloseAsync(CancellationToken cancellationToken = default);
     Task<byte[]?> ReceiveAsync(CancellationToken cancellationToken = default);
     void Cancel(int code = 1);
+    IReadOnlyList<IpcMetadataEntry> Trailers => Array.Empty<IpcMetadataEntry>();
 }
 
 public interface IModuleTransport

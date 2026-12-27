@@ -1,15 +1,20 @@
 package ffierror
 
 import (
+	"context"
+	"errors"
 	"reflect"
+	"strings"
 
 	pb "github.com/ivere27/synurang/pkg/api"
 	"google.golang.org/protobuf/proto"
 )
 
 const (
-	grpcCodeOK      int32 = 0
-	grpcCodeUnknown int32 = 2
+	grpcCodeOK               int32 = 0
+	grpcCodeCanceled         int32 = 1
+	grpcCodeUnknown          int32 = 2
+	grpcCodeDeadlineExceeded int32 = 4
 )
 
 type protoCarrier interface {
@@ -66,18 +71,35 @@ func FromError(err error) *pb.Error {
 		return nil
 	}
 
-	if carrier, ok := err.(protoCarrier); ok {
+	var carrier protoCarrier
+	if errors.As(err, &carrier) {
 		if pbErr := carrier.FfiErrorProto(); pbErr != nil {
-			return cloneProtoError(pbErr)
+			out := cloneProtoError(pbErr)
+			out.Message = strings.ToValidUTF8(out.Message, "\uFFFD")
+			return out
 		}
 	}
 
 	if pbErr, ok := fromGrpcStatus(err); ok {
+		pbErr.Message = strings.ToValidUTF8(pbErr.Message, "\uFFFD")
 		return pbErr
 	}
 
+	if errors.Is(err, context.Canceled) {
+		return &pb.Error{
+			Message:  "Call cancelled",
+			GrpcCode: grpcCodeCanceled,
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &pb.Error{
+			Message:  "Deadline exceeded",
+			GrpcCode: grpcCodeDeadlineExceeded,
+		}
+	}
+
 	return &pb.Error{
-		Message:  err.Error(),
+		Message:  strings.ToValidUTF8(err.Error(), "\uFFFD"),
 		GrpcCode: grpcCodeUnknown,
 	}
 }
@@ -87,10 +109,11 @@ func Marshal(err error) []byte {
 	if pbErr == nil {
 		return nil
 	}
+	pbErr.Message = strings.ToValidUTF8(pbErr.Message, "\uFFFD")
 	data, marshalErr := proto.Marshal(pbErr)
 	if marshalErr != nil {
 		fallback, _ := proto.Marshal(&pb.Error{
-			Message:  err.Error(),
+			Message:  strings.ToValidUTF8(err.Error(), "\uFFFD"),
 			GrpcCode: grpcCodeUnknown,
 		})
 		if len(fallback) == 0 {

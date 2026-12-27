@@ -3,12 +3,15 @@
 > gRPC over FFI and IPC
 
 For asynchronous services shared between **native libraries and browser/Node
-WebAssembly**, use the [module call runtime](CALL-RUNTIME.md). C/C++ compile with
-Clang directly; Rust and Go use their own runtimes. Typed clients work with or
-without workers and do not require gRPC. Go/Rust backends do not depend on the
-C callback runtime.
+WebAssembly**, use the [module call runtime](CALL-RUNTIME.md). For **zero-gRPC
+local daemons (N:1), isolated child processes (1:1), and network TCP/TLS
+streams** over the same `.proto` services, use the
+[lightweight stream & IPC runtime](IPC-RUNTIME.md). C/C++ compile with Clang
+directly; all 9 languages (Rust, Go, TypeScript, Python, C#, Dart, Java/Kotlin,
+C++17, and Swift) share one 9-byte multiplexed wire protocol (`SIPC` v1) without
+gRPC dependencies.
 
-FFI and IPC transport for gRPC. Implements `grpc.ClientConnInterface` — same client code works over FFI, IPC, or network.
+FFI and IPC transport for protobuf RPC and gRPC. Implements `grpc.ClientConnInterface` — same client code works over FFI, IPC, or network.
 
 ```go
 // Network gRPC (the usual way)
@@ -17,12 +20,13 @@ conn, _ := grpc.Dial("localhost:50051")
 // Synurang FFI - source (compiled-in backend)
 conn := api.NewMyServiceFfiClientConn(server)
 
-// Synurang FFI - plugin (loaded at runtime)
+// Synurang FFI - 1st-gen plugin (runtime-free, loaded at runtime)
 plugin := synurang.LoadPlugin("./plugin.so")
 conn := synurang.NewPluginClientConn(plugin, "MyService")
 
-// Synurang IPC (child process)
-conn, _ := synurang.StartProcess(ctx, exec.Command("./child"))
+// Synurang IPC - 2nd-gen zero-gRPC (1:1 child spawn, N:1 daemon UDS/Pipe, or TCP)
+proc, _ := ipc.Spawn(ctx, exec.Command("./child")) // or ipc.Connect(ctx, "unix:///tmp/svc.sock")
+conn := callgrpc.New(proc.Client())                // or use zero-gRPC mode=client directly!
 
 // Same client code works for all!
 client := pb.NewGreeterClient(conn)
@@ -105,8 +109,10 @@ kind of output. Omitting `lang` preserves the legacy combined Go/Dart output.
 | Language | Mode | Output | Description |
 |----------|------|--------|-------------|
 | c / cpp | `module` | `_lite.h/.c` + `_ffi.h/.c` | Async callback provider, native and direct Clang WASM |
-| rust | `module` | `_ffi.rs` | Async Future/Waker provider, native and raw WASM |
-| go | `module` | `_ffi.pb.go` | Goroutine/context provider, native and Go WASM |
+| rust | `module` | `_ffi.rs` | Async Future/Waker provider, native, WASM, and `IpcServer` |
+| rust | `client` | `_client.rs` | Typed async client over any `synurang_host::Transport` (FFI or IPC/TCP) |
+| go | `module` | `_ffi.pb.go` | Goroutine/context provider, native, Go WASM, `pkg/ipc`, and `callgrpc.NewServer` |
+| go | `client` | `_client.pb.go` | Zero-gRPC typed client over any `call.Transport` (FFI or IPC/TCP) |
 | typescript | `client` | `_ffi.ts` + `_lite.ts` + runtime | Promise/stream client over native, WASM or workers |
 | dart / java / csharp / python / swift | `client` | Typed client and language-appropriate codecs | New call host; see the [capability table](CALL-RUNTIME.md#generator-capabilities) |
 | go | *(default)* | `_ffi.pb.go` | gRPC FFI client/server bindings |
@@ -174,20 +180,23 @@ Host loads plugin as `.so`/`.dll` via `dlopen`/`LoadLibrary`.
 | C# (.NET) | Go/C++/Rust | ✓ | ✓ | Experimental |
 | Python 3.10+ | Go/C++/Rust | ✓ | ✓ | Experimental |
 
-### Process Mode (IPC)
+### Process Mode (IPC — `SIPC` v1)
 
-Parent spawns child process with gRPC over IPC.
+Parent spawns child process (or connects to an N:1 daemon / TCP server) over the zero-gRPC `SIPC` v1 multiplexed byte-stream protocol. See [IPC-RUNTIME.md](IPC-RUNTIME.md).
 
-| Host (Parent) | Child | Unix | Windows | Status |
-|---------------|-------|------|---------|--------|
-| Go | Go/C++/Rust | socketpair | named pipes | Stable |
-| Dart | Go/C++/Rust | TCP loopback | TCP loopback | Stable |
-| C++ | Go/C++/Rust | socketpair | TCP loopback | Experimental |
-| Rust | Go/C++/Rust | socketpair | named pipes | Experimental |
-| Java/Android | Go/C++/Rust | socketpair | TCP loopback | Experimental |
-| C# (.NET) | Go/C++/Rust | socketpair | named pipes | Experimental |
+| Host (Parent) | Unix (`unix://` / `spawn`) | Windows (`pipe://` / `spawn`) | TCP (`tcp://`) |
+|---------------|----------------------------|-------------------------------|----------------|
+| Rust | `unix://` / `socketpair` (`fd:3`) | `pipe://` (named pipe) | `tcp://` |
+| Go | `unix://` / `socketpair` (`fd:3`) | `pipe://` (overlapped named pipe) | `tcp://` |
+| TypeScript | `unix://` / `socketpair` (`fd:3`) | `pipe://` (named pipe) | `tcp://` |
+| Python 3.10+ | `unix://` / `socketpair` (`fd:3`) | `pipe://` (zero-dep `ctypes`) | `tcp://` |
+| C# (.NET 8) | `unix://` (`0700` UDS on spawn; child accepts `fd:<N>`) | `pipe://` (named pipe) | `tcp://` |
+| Dart | `unix://` (UDS on spawn; child accepts `fd:<N>`) | `tcp://` loopback on `spawn` | `tcp://` |
+| Java/Kotlin | `unix://` (16+) / JNI `socketpair` | `tcp://` loopback on `spawn` | `tcp://` |
+| C++17 | `unix://` / `socketpair` (`fd:3`) | `pipe://` (overlapped named pipe) | `tcp://` |
+| Swift | `unix://` / `socketpair` (`fd:3`) | — | `tcp://` |
 
-> **Note:** Java/Android uses socketpair on Unix (requires grpc-okhttp on classpath), TCP loopback otherwise. C# uses socketpair on Unix (with TCP loopback fallback), named pipes on Windows (with TCP loopback fallback). Dart uses TCP loopback on all platforms ([dart-lang/sdk#46196](https://github.com/dart-lang/sdk/issues/46196)). C++ uses TCP loopback on Windows only ([grpc/grpc#13447](https://github.com/grpc/grpc/issues/13447)). For TCP loopback, child must print `SYNURANG_PORT:<port>` to stdout. For named pipes, child must print `SYNURANG_PIPE:<pipename>` to stdout.
+> **Note:** Spawned children receive `SYNURANG_IPC` (`fd:<N>`, `pipe:<name>`, `unix://<path>`, or `tcp://<host>:<port>`) and call `serve_child` / `ServeChild` / `serveChild`. 1st-gen `PluginHost` FFI remains preserved across all languages.
 
 ---
 
@@ -287,119 +296,64 @@ All RPC types supported including streaming.
 
 ---
 
-## Process Mode (Parent-Child IPC)
+## Stream & IPC Runtime (N:1 Daemons, 1:1 Child Processes, and TCP/TLS)
 
-Run gRPC services in a separate child process with a secure, private IPC channel.
+See [IPC-RUNTIME.md](IPC-RUNTIME.md) for the complete `SIPC` v1 wire specification, cross-language examples, and the **1st-gen → 2nd-gen migration guide**.
 
-> **Note**: Parent process is always the gRPC **client**, child process is the gRPC **server**. The child can be written in any language (Go, C++, Rust, etc.).
+The 2nd-gen lightweight IPC runtime replaces 1st-gen gRPC process mode with a single zero-gRPC 9-byte multiplexed protocol across all 9 languages (**Rust, Go, TypeScript, Python, C#, Dart, Java/Kotlin, C++17, Swift**):
 
-- **Unix/Linux/macOS/Android**: Uses `socketpair` (Go/C++/Rust/Java) or TCP loopback (Dart).
-- **Windows**: Uses Named Pipes (Go/Rust) or TCP loopback (C++/Dart/Java). See [Process Mode table](#process-mode-ipc).
+- **N:1 local daemons**: `unix:///path/to.sock` and `pipe://\\.\pipe\name`
+- **1:1 isolated child processes**: Unix `socketpair` (`SYNURANG_IPC=fd:<N>`) and Windows named pipes (`SYNURANG_IPC=pipe:...`)
+- **Network streams**: `tcp://host:port` or any custom duplex stream (TLS, QUIC)
+- **Optional standard HTTP/2 gRPC server**: expose the exact same `pkg/module.Instance` via `callgrpc.NewServer(inst)` without changing service code
 
 **Parent Process (Go):**
 
 ```go
 cmd := exec.Command("./child-process")
-conn, err := synurang.StartProcess(ctx, cmd)
+proc, err := ipc.Spawn(ctx, cmd) // or ipc.Connect(ctx, "unix:///tmp/service.sock")
 if err != nil {
     log.Fatal(err)
 }
-defer conn.Close()
+defer proc.Close()
 
-client := pb.NewMyServiceClient(conn)
+// Zero-gRPC generated client (mode=client):
+client := pb.NewMyServiceCallClient(proc.Client())
+// Or standard generated gRPC client via pkg/callgrpc:
+// client := pb.NewMyServiceClient(callgrpc.New(proc.Client()))
 resp, _ := client.DoSomething(ctx, req)
 ```
 
-### Child Process Examples
+### Child / Daemon Server Examples
 
-Parent can be Go, Dart, C++, Rust, Java, or C#. Child can be **any language** that supports gRPC.
-
-**Go Child:**
+**Go Server (`mode=module` — serves IPC, TCP, FFI, or standard gRPC):**
 
 ```go
-ln, err := synurang.NewIPCListener()
-if err != nil {
-    log.Fatal(err)
-}
+inst := module.New()
+pb.RegisterMyServiceModule(inst, &server{})
 
-s := grpc.NewServer()
-pb.RegisterMyServiceServer(s, &server{})
-s.Serve(ln)
+// 1:1 child process (reads SYNURANG_IPC):
+ipc.NewServer(inst).ServeChild(ctx)
+// Or N:1 daemon / TCP:
+// ipc.NewServer(inst).ListenAndServe("unix:///tmp/service.sock")
+// Or standard HTTP/2 gRPC server:
+// callgrpc.NewServer(inst).Serve(tcpListener)
 ```
 
-**C++ Child (Unix - socketpair):**
-
-```cpp
-#include <grpcpp/grpcpp.h>
-#include <grpcpp/server_posix.h>
-#include <cstdlib>
-
-int main() {
-    int fd = std::stoi(std::getenv("SYNURANG_IPC"));
-
-    grpc::ServerBuilder builder;
-    builder.RegisterService(&service);
-    auto server = builder.BuildAndStart();
-
-    // Add the already-connected socketpair fd to the server
-    grpc::AddInsecureChannelFromFd(server.get(), fd);
-
-    server->Wait();
-}
-```
-
-**C++ Child (Windows - TCP loopback):**
-
-```cpp
-#include <grpcpp/grpcpp.h>
-#include <iostream>
-
-int main() {
-    grpc::ServerBuilder builder;
-    int selected_port = 0;
-    builder.AddListeningPort("127.0.0.1:0",
-                             grpc::InsecureServerCredentials(),
-                             &selected_port);
-    builder.RegisterService(&service);
-    auto server = builder.BuildAndStart();
-
-    // Report port to parent (required for Windows)
-    std::cout << "SYNURANG_PORT:" << selected_port << std::endl;
-
-    server->Wait();
-}
-```
-
-**Rust Child (tonic - Unix socketpair):**
+**Rust Server (`mode=module` — zero gRPC/tonic dependencies):**
 
 ```rust
-use std::os::unix::io::FromRawFd;
-use tonic::transport::Server;
-use tokio::net::UnixStream;
+let mut inst = synurang_call::Instance::default();
+register_my_service(&mut inst, Arc::new(MyService::default()))?;
+let router = Arc::new(inst.into_router());
 
-#[tokio::main]
-async fn main() {
-    let fd: i32 = std::env::var("SYNURANG_IPC").unwrap().parse().unwrap();
-
-    // socketpair gives us an already-connected stream, not a listener
-    let std_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
-    std_stream.set_nonblocking(true).unwrap();
-    let stream = UnixStream::from_std(std_stream).unwrap();
-
-    Server::builder()
-        .add_service(MyServiceServer::new(MyService::default()))
-        .serve_with_incoming(futures::stream::once(async { Ok::<_, std::io::Error>(stream) }))
-        .await
-        .unwrap();
-}
+// 1:1 child process (reads SYNURANG_IPC):
+synurang_host::IpcServer::serve_child(router, Default::default()).await?;
+// Or N:1 daemon / TCP:
+// synurang_host::IpcServer::bind("unix:///tmp/service.sock", router, Default::default()).await?.serve().await?;
 ```
 
-### Benefits
-
-- `StartProcess` returns a standard `*grpc.ClientConn`
-- `NewIPCListener` returns a standard `net.Listener`
-- Child process language is transparent to parent
-- No network configuration required
+See [IPC-RUNTIME.md](IPC-RUNTIME.md) for usage examples and migration tables for C#, Dart, Java/Kotlin, C++, and Swift.
 
 ---
 
@@ -466,9 +420,6 @@ go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
 
 # For Dart
 dart pub global activate protoc_plugin
-
-# For C++ (Process Mode)
-sudo apt-get install protobuf-compiler-grpc
 ```
 
 ### Build and publish releases
@@ -692,23 +643,23 @@ Message classes share binary/JSON conversion methods within each generated modul
 
 The lite module emits compact field declarations and expands them once when the module loads. `Message.fields` retains the complete metadata, and `MessageFields` derives its field numbers from that same declaration. Enums and oneof cases use constant objects with shared numeric reverse lookup, plus TypeScript value types. Use `Status.READY` as a value, `Status` as the enum type, and `typeof Status.READY` as a single-member type. These helpers require neither an external runtime nor dynamic code evaluation; message initialization and serialization keep their existing execution paths.
 
-**TypeScript gRPC (`@grpc/grpc-js`)**: `--synurang-ffi_opt=lang=typescript,grpc=js` also emits `<schema>_grpc.ts` with grpc-js service definitions (`GreeterService`), server interfaces (`GreeterServer`) and clients (`GreeterClient`) for the lite messages, plus one shared `synurang_grpc.ts` transport. The clients are ordinary grpc-js clients: the same unary, server-, client- and bidi-streaming calls with metadata/options overloads, returning `ClientUnaryCall`/stream objects and failing with `ServiceError`. To run a client over FFI, pass `new PluginChannel(host, GreeterService)` as `channelOverride`. Like Go's `NewPluginClientConn`, it implements the transport interface itself, so interceptors, deadlines, `waitForReady` and `call.cancel()` behave as they do over the network. Clients from other grpc-js generators work with it too. This output requires Node.js; `_ffi.ts` and `_lite.ts` stay dependency-free for browsers, and IPC is not yet available from TypeScript.
+**TypeScript gRPC (`@grpc/grpc-js`)**: `--synurang-ffi_opt=lang=typescript,grpc=js` also emits `<schema>_grpc.ts` with grpc-js service definitions (`GreeterService`), server interfaces (`GreeterServer`) and clients (`GreeterClient`) for the lite messages, plus one shared `synurang_grpc.ts` transport. The clients are ordinary grpc-js clients: the same unary, server-, client- and bidi-streaming calls with metadata/options overloads, returning `ClientUnaryCall`/stream objects and failing with `ServiceError`. To run a client over FFI, pass `new PluginChannel(host, GreeterService)` as `channelOverride`. Like Go's `NewPluginClientConn`, it implements the transport interface itself, so interceptors, deadlines, `waitForReady` and `call.cancel()` behave as they do over the network. Clients from other grpc-js generators work with it too. This output requires Node.js; `_ffi.ts` and `_lite.ts` stay dependency-free for browsers. For local daemons, 1:1 child processes, and TCP streams from Node.js without `@grpc/grpc-js`, use `@synurang/runtime/ipc` (`SIPC` v1; see [IPC-RUNTIME.md](IPC-RUNTIME.md)).
 
 The host bridges to the plugin ABI (a native addon, koffi, a wasm module, ...): `invoke(serviceName, methodName, data)`, and for streaming methods `openStream(serviceName, methodName)` returning `send`/`recv`/`closeSend`/`close`. Each may return a value or a promise. For an error payload, throw `FfiError.fromPayload(payload)`: the call fails with `code` set to `grpc_code` (`UNKNOWN` when unset), `details` set to the message, and the `core.v1.Error` in the standard `grpc-status-details-bin` trailer. `FfiError.fromStatus(err)` decodes that trailer over FFI, and also over the network when the server attaches the error with `status.WithDetails`. The plugin ABI carries no metadata, so outgoing metadata is ignored and responses carry none. `test/typescript/grpc_plugin_e2e.ts` implements a koffi host and runs one client against both the Go plugin and a Go gRPC server.
 
-**Python 3.10+**: `--synurang-ffi_opt=lang=python` (or `lang=py`). Generates dependency-free `_lite.py` protobuf message classes and a transport-neutral `_ffi.py` service client for proto3 schemas. The generated `ServiceClient` accepts either `FfiTransport` for an in-process shared library or the optional synchronous `GrpcTransport` for a remote server; the existing `ServiceFfi(PluginHost)` form remains available. All four RPC cardinalities are supported. `mode=lite` emits only messages. No `google.protobuf` runtime or `protoc --python_out` step is needed. Python 2 is not supported. Python does not currently provide a plugin server or process host.
+**Python 3.10+**: `--synurang-ffi_opt=lang=python` (or `lang=py`). Generates dependency-free `_lite.py` protobuf message classes and a transport-neutral `_ffi.py` service client for proto3 schemas. The generated `ServiceClient` accepts `FfiTransport` for an in-process shared library, `IpcClient` / `AsyncIpcClient` (`SIPC` v1 IPC over `unix://`, Windows `pipe://`, `tcp://`, or 1:1 `spawn()`), or the optional synchronous `GrpcTransport` for a remote server; the existing `ServiceFfi(PluginHost)` form remains available. All four RPC cardinalities are supported, and `IpcServer` serves Python IPC/TCP endpoints. `mode=lite` emits only messages. No `google.protobuf` runtime or `protoc --python_out` step is needed. Python 2 is not supported. Python does not currently provide a 1st-gen FFI plugin server.
 
 #### C# .NET Version Compatibility
 
-| Target | Plugin (FFI) | CallInvoker (gRPC) | Process (TCP) | Process (named pipe) | Process (socketpair) |
-|--------|-------------|-------------------|---------------|---------------------|---------------------|
-| .NET Framework 4.0+ | Full | — | — | — | — |
-| .NET Core 3.1 | Full | Full | Full | — | — |
-| .NET 5.0+ | Full | Full | Full | Full (Windows) | Full (Unix) |
+| Target | 1st-gen Plugin (FFI) | 1st-gen `SynurangCallInvoker` (gRPC) | 2nd-gen `Synurang.Call` IPC (`SIPC` v1) | 2nd-gen `Synurang.Call.Grpc` (`ModuleCallInvoker`) |
+|--------|----------------------|--------------------------------------|-----------------------------------------|----------------------------------------------------|
+| .NET Framework 4.0+ | Full | — | — | — |
+| .NET Core 3.1 / .NET 5.0+ | Full | Full | — | — |
+| .NET 8.0+ | Full | Full | Full (`unix://`, `pipe://`, `tcp://`, `SpawnAsync`) | Full |
 
-- **.NET Framework 4.0** — Plugin/FFI mode only. Uses `kernel32!LoadLibrary/GetProcAddress` for native loading. Windows XP compatible.
-- **.NET Core 3.1** — Full plugin + gRPC support. Uses `NativeLibrary` for native loading. TCP loopback on all platforms.
-- **.NET 5.0+** — All features. Named pipes on Windows via `SocketsHttpHandler.ConnectCallback`. Socketpair on Unix.
+- **.NET Framework 4.0+** — 1st-gen `Synurang` Plugin/FFI mode only (`kernel32!LoadLibrary/GetProcAddress`).
+- **.NET Core 3.1 / .NET 5.0+** — 1st-gen `Synurang` Plugin/FFI + `SynurangCallInvoker` (`NativeLibrary`).
+- **.NET 8.0+** — Adds 2nd-gen zero-dependency `Synurang.Call` (`ModuleHost`, `IpcClient`, `IpcServer` over `unix://`, Windows named `pipe://`, `tcp://`, and `SpawnAsync`) plus optional `Synurang.Call.Grpc` (`ModuleCallInvoker`).
 
 ---
 
@@ -838,10 +789,10 @@ Four Maven packages — two for Android (AAR), two for desktop (JAR with embedde
 
 | Package | Platform | Contents |
 |---------|----------|----------|
-| `synurang-android` | Android | Core: PluginHost, ProcessHost, JNI bridge (AAR) |
-| `synurang-android-grpc` | Android | SynurangChannel, SynurangClientCall (AAR) |
+| `synurang-android` | Android | Core: PluginHost, ModuleHost, IpcClient/IpcServer, JNI bridge (AAR) |
+| `synurang-android-grpc` | Android | SynurangChannel, SynurangClientCall, ModuleChannel, ModuleClientCall (AAR) |
 | `synurang-desktop` | Linux/macOS/Windows | Core + embedded JNI natives for 5 platforms (JAR) |
-| `synurang-desktop-grpc` | Linux/macOS/Windows | SynurangChannel, SynurangClientCall (JAR) |
+| `synurang-desktop-grpc` | Linux/macOS/Windows | SynurangChannel, SynurangClientCall, ModuleChannel, ModuleClientCall (JAR) |
 
 The desktop JAR auto-extracts the native library at runtime — no `-Djava.library.path` needed.
 
@@ -863,9 +814,11 @@ PluginHost plugin = PluginHost.load("./libplugin.so");
 byte[] resp = plugin.invoke("MyService", "/pkg.MyService/Method", requestBytes);
 PluginStream stream = plugin.openStream("MyService", "/pkg.MyService/StreamMethod");
 
-// Process mode — socketpair IPC on Unix, TCP loopback fallback on Windows
-ProcessHost proc = ProcessHost.start("./child-process");
-ManagedChannel channel = (ManagedChannel) proc.channel();  // socketpair, no TCP
+// Process mode — SIPC v1 (socketpair via JNI on Unix, UDS/TCP fallback without JNI)
+try (IpcProcess proc = IpcClient.spawn(Collections.singletonList("./child-process"))) {
+    Channel channel = new ModuleChannel(proc.getClient());  // optional grpc-java adapter
+    // Or zero-gRPC generated client: new MyServiceClient(proc.getClient())
+}
 
 // Plugin mode — drop-in grpc-java Channel (requires synurang-android-grpc)
 Channel channel = SynurangChannel.create(plugin, "MyService");
@@ -886,9 +839,10 @@ var invoker = new SynurangCallInvoker(plugin, "MyService");
 var client = new MyService.MyServiceClient(invoker);
 var reply = client.SayHello(request);  // goes through FFI, not TCP
 
-// Process mode — socketpair IPC on Unix, TCP loopback on Windows
-using var proc = ProcessHost.Start("./child-process");
-var channel = proc.Channel;  // GrpcChannel over socketpair
+// Process mode — SIPC v1 (UDS on Unix, named pipe on Windows)
+await using var proc = await IpcClient.SpawnAsync("./child-process");
+var invoker = new ModuleCallInvoker(proc.Client);  // optional gRPC adapter
+// Or zero-gRPC generated client: new MyServiceClient(proc.Client)
 
 // Low-level API (when you don't want grpc-dotnet dependency)
 byte[] resp = plugin.Invoke("MyService", "/pkg.MyService/Method", requestBytes);
@@ -915,23 +869,32 @@ synurang/
 ├── cmd/
 │   ├── server/main.go                # FFI entry point example
 │   └── protoc-gen-synurang-ffi/      # Rust generator (Go/Dart/C++/Rust/Java/C#/TS/C/Swift/Python output)
+├── crates/
+│   ├── synurang-call/                # Rust 2nd-gen module call router & service traits
+│   └── synurang-host/                # Rust host library (PluginHost, ModuleHost, SIPC v1 IpcClient/IpcServer)
 ├── pkg/
-│   ├── synurang/                     # Runtime library
-│   │   ├── synurang.go               # FfiClientConn
-│   │   ├── plugin.go                 # Plugin loader
-│   │   └── plugin_conn.go            # PluginClientConn
+│   ├── synurang/                     # 1st-gen runtime library (FfiClientConn, PluginHost, PluginClientConn)
+│   ├── call/                         # 2nd-gen transport-neutral Go call contract
+│   ├── module/                       # 2nd-gen Go module.Instance & FFI/WASM module ABI
+│   ├── ipc/                          # 2nd-gen Go SIPC v1 IpcClient/IpcServer (UDS/Pipe/TCP/socketpair)
+│   ├── callgrpc/                     # Optional HTTP/2 gRPC client/server bridge for pkg/call & pkg/module
 │   └── service/                      # Server implementation
-├── lib/                              # Dart package
+├── lib/                              # Dart package (1st-gen FFI + 2nd-gen ModuleHost & SIPC v1 IPC)
 │   ├── synurang.dart                 # Main entry point
+│   ├── module.dart                   # 2nd-gen module & IPC entry point
 │   └── src/generated/                # Generated proto
+├── typescript/                       # TypeScript/Node runtime (@synurang/runtime & @synurang/runtime/ipc)
+├── swift/                            # Swift package (SynurangLite: ModuleHost, SIPC v1 IpcClient/IpcServer)
 ├── java/                             # Java host library (multi-module Gradle)
-│   ├── core/                         # Core module: PluginHost, ProcessHost, JNI bridge (zero dependencies)
-│   │   ├── src/main/java/            # PluginHost, PluginStream, BidiStream, SynurangJni, etc.
+│   ├── core/                         # Core module: PluginHost, ModuleHost, IpcClient/IpcServer, JNI bridge
+│   │   ├── src/main/java/            # PluginHost, IpcClient, IpcServer, SynurangJni, etc.
 │   │   └── src/main/c/               # JNI native layer
-│   └── grpc/                         # gRPC module: SynurangChannel, SynurangClientCall (requires grpc-api)
+│   └── grpc/                         # gRPC module: SynurangChannel, SynurangClientCall, ModuleChannel, ModuleClientCall
 ├── csharp/                           # C# host library (pure managed)
-│   └── Synurang/                     # PluginHost, SynurangCallInvoker, ProcessHost
-├── python/                           # Python 3.10+ FFI + optional remote gRPC transports
+│   ├── Synurang/                     # PluginHost, SynurangCallInvoker (1st-gen FFI)
+│   ├── Synurang.Call/                # ModuleHost, IpcClient, IpcServer (.NET 8, zero deps)
+│   └── Synurang.Call.Grpc/           # ModuleCallInvoker (optional gRPC adapter)
+├── python/                           # Python 3.10+ FFI, SIPC v1 IPC, and optional remote gRPC transports
 ├── example/                          # Working examples
 │   ├── go/                           # Go examples
 │   │   ├── service/                  # Shared service logic

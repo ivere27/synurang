@@ -8,8 +8,12 @@ public static class ModuleClient
         TRequest request, Func<TRequest, byte[]> encode, Func<byte[], TResponse> decode, ModuleCallOptions? options = null)
     {
         await using var call = transport.Open(path, false, false, options);
-        await call.SendAsync(encode(request)).ConfigureAwait(false);
-        await call.HalfCloseAsync().ConfigureAwait(false);
+        try
+        {
+            await call.SendAsync(encode(request)).ConfigureAwait(false);
+            await call.HalfCloseAsync().ConfigureAwait(false);
+        }
+        catch (ModuleRequestClosedException) { /* The receive path owns final status. */ }
         return await OneAsync(call, decode).ConfigureAwait(false);
     }
 
@@ -28,8 +32,12 @@ public static class ModuleClient
         ModuleCallOptions? options = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         await using var call = transport.Open(path, false, true, options);
-        await call.SendAsync(encode(request), cancellationToken).ConfigureAwait(false);
-        await call.HalfCloseAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await call.SendAsync(encode(request), cancellationToken).ConfigureAwait(false);
+            await call.HalfCloseAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (ModuleRequestClosedException) { /* The receive loop owns final status. */ }
         while (await call.ReceiveAsync(cancellationToken).ConfigureAwait(false) is { } data) yield return decode(data);
     }
 

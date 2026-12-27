@@ -23,12 +23,38 @@ import java.nio.channels.SocketChannel;
 class SocketPairSocket extends Socket {
 
     private final int fd;
-    private volatile boolean closed = false;
-    private volatile boolean inputShutdown = false;
-    private volatile boolean outputShutdown = false;
+    private final Object ioLock = new Object();
+    private int activeIo = 0;
+    private boolean closeRequested = false;
+    private boolean fdClosed = false;
+    private boolean inputShutdown = false;
+    private boolean outputShutdown = false;
 
     SocketPairSocket(int fd) {
         this.fd = fd;
+    }
+
+    private void enterIo() throws SocketException {
+        synchronized (ioLock) {
+            if (closeRequested || fdClosed) {
+                throw new SocketException("Socket closed");
+            }
+            activeIo++;
+        }
+    }
+
+    private void exitIo() {
+        boolean shouldClose = false;
+        synchronized (ioLock) {
+            activeIo--;
+            if (activeIo == 0 && closeRequested && !fdClosed) {
+                fdClosed = true;
+                shouldClose = true;
+            }
+        }
+        if (shouldClose) {
+            SynurangJni.nativeCloseFd(fd);
+        }
     }
 
     @Override
@@ -48,51 +74,81 @@ class SocketPairSocket extends Socket {
 
     @Override
     public InputStream getInputStream() throws IOException {
-        if (closed) throw new SocketException("Socket closed");
+        synchronized (ioLock) {
+            if (closeRequested || fdClosed) throw new SocketException("Socket closed");
+        }
         return new SocketPairInputStream();
     }
 
     @Override
     public OutputStream getOutputStream() throws IOException {
-        if (closed) throw new SocketException("Socket closed");
+        synchronized (ioLock) {
+            if (closeRequested || fdClosed) throw new SocketException("Socket closed");
+        }
         return new SocketPairOutputStream();
     }
 
     @Override
-    public synchronized void close() throws IOException {
-        if (closed) return;
-        closed = true;
-        if (!inputShutdown) {
-            try { SynurangJni.nativeShutdownFd(fd, 0); } catch (Exception e) { /* ignore */ }
+    public void close() throws IOException {
+        synchronized (ioLock) {
+            if (closeRequested) return;
+            closeRequested = true;
             inputShutdown = true;
-        }
-        if (!outputShutdown) {
-            try { SynurangJni.nativeShutdownFd(fd, 1); } catch (Exception e) { /* ignore */ }
             outputShutdown = true;
+            if (fdClosed) return;
+            // Pin fd during shutdown(SHUT_RDWR) so exitIo() cannot close fd concurrently.
+            activeIo++;
         }
-        SynurangJni.nativeCloseFd(fd);
+        try {
+            SynurangJni.nativeShutdownFd(fd, 2);
+        } catch (Throwable ignored) {
+        } finally {
+            exitIo();
+        }
     }
 
     // =========================================================================
     // Socket state
     // =========================================================================
 
-    @Override public boolean isConnected() { return !closed; }
+    @Override public boolean isConnected() {
+        synchronized (ioLock) { return !closeRequested && !fdClosed; }
+    }
     @Override public boolean isBound() { return true; }
-    @Override public synchronized boolean isClosed() { return closed; }
-    @Override public synchronized boolean isInputShutdown() { return inputShutdown; }
-    @Override public synchronized boolean isOutputShutdown() { return outputShutdown; }
-
-    @Override
-    public synchronized void shutdownInput() throws IOException {
-        SynurangJni.nativeShutdownFd(fd, 0);
-        inputShutdown = true;
+    @Override public boolean isClosed() {
+        synchronized (ioLock) { return closeRequested || fdClosed; }
+    }
+    @Override public boolean isInputShutdown() {
+        synchronized (ioLock) { return inputShutdown; }
+    }
+    @Override public boolean isOutputShutdown() {
+        synchronized (ioLock) { return outputShutdown; }
     }
 
     @Override
-    public synchronized void shutdownOutput() throws IOException {
-        SynurangJni.nativeShutdownFd(fd, 1);
-        outputShutdown = true;
+    public void shutdownInput() throws IOException {
+        enterIo();
+        try {
+            SynurangJni.nativeShutdownFd(fd, 0);
+            synchronized (ioLock) {
+                inputShutdown = true;
+            }
+        } finally {
+            exitIo();
+        }
+    }
+
+    @Override
+    public void shutdownOutput() throws IOException {
+        enterIo();
+        try {
+            SynurangJni.nativeShutdownFd(fd, 1);
+            synchronized (ioLock) {
+                outputShutdown = true;
+            }
+        } finally {
+            exitIo();
+        }
     }
 
     // =========================================================================
@@ -101,32 +157,62 @@ class SocketPairSocket extends Socket {
 
     @Override
     public void setSoTimeout(int timeout) throws SocketException {
-        SynurangJni.nativeSetSoTimeout(fd, timeout);
+        enterIo();
+        try {
+            SynurangJni.nativeSetSoTimeout(fd, timeout);
+        } finally {
+            exitIo();
+        }
     }
 
     @Override
     public int getSoTimeout() throws SocketException {
-        return SynurangJni.nativeGetSoTimeout(fd);
+        enterIo();
+        try {
+            return SynurangJni.nativeGetSoTimeout(fd);
+        } finally {
+            exitIo();
+        }
     }
 
     @Override
     public void setReceiveBufferSize(int size) throws SocketException {
-        SynurangJni.nativeSetRecvBufSize(fd, size);
+        enterIo();
+        try {
+            SynurangJni.nativeSetRecvBufSize(fd, size);
+        } finally {
+            exitIo();
+        }
     }
 
     @Override
     public int getReceiveBufferSize() throws SocketException {
-        return SynurangJni.nativeGetRecvBufSize(fd);
+        enterIo();
+        try {
+            return SynurangJni.nativeGetRecvBufSize(fd);
+        } finally {
+            exitIo();
+        }
     }
 
     @Override
     public void setSendBufferSize(int size) throws SocketException {
-        SynurangJni.nativeSetSendBufSize(fd, size);
+        enterIo();
+        try {
+            SynurangJni.nativeSetSendBufSize(fd, size);
+        } finally {
+            exitIo();
+        }
     }
 
     @Override
     public int getSendBufferSize() throws SocketException {
-        return SynurangJni.nativeGetSendBufSize(fd);
+        enterIo();
+        try {
+            return SynurangJni.nativeGetSendBufSize(fd);
+        } finally {
+            exitIo();
+        }
     }
 
     // TCP no-delay: lie to OkHttp — UDS has no Nagle algorithm
@@ -156,11 +242,15 @@ class SocketPairSocket extends Socket {
     @Override public void sendUrgentData(int data) { throw new UnsupportedOperationException(); }
     @Override public void setPerformancePreferences(int connectionTime, int latency, int bandwidth) { throw new UnsupportedOperationException(); }
 
-    @Override
-    public SocketAddress getLocalSocketAddress() { return new SocketAddress() {}; }
+    private static final SocketAddress DUMMY_ADDR = new SocketAddress() {
+        private static final long serialVersionUID = 1L;
+    };
 
     @Override
-    public SocketAddress getRemoteSocketAddress() { return new SocketAddress() {}; }
+    public SocketAddress getLocalSocketAddress() { return DUMMY_ADDR; }
+
+    @Override
+    public SocketAddress getRemoteSocketAddress() { return DUMMY_ADDR; }
 
     // =========================================================================
     // Inner streams — delegate to JNI read/write
@@ -176,13 +266,22 @@ class SocketPairSocket extends Socket {
 
         @Override
         public int read(byte[] b, int off, int len) throws IOException {
-            if (closed) throw new SocketException("Socket closed");
-            if (len == 0) return 0;
+            if (b == null) throw new NullPointerException("buffer is null");
+            if (off < 0 || len < 0 || off > b.length - len) {
+                throw new IndexOutOfBoundsException("invalid buffer offset/length");
+            }
+            if (len == 0) {
+                if (isClosed()) throw new SocketException("Socket closed");
+                return 0;
+            }
+            enterIo();
             try {
                 int n = SynurangJni.nativeReadFd(fd, b, off, len);
                 return n == 0 ? -1 : n;  // 0 from read() = EOF = -1 in Java
             } catch (FfiError e) {
                 throw new IOException(e.getMessage(), e);
+            } finally {
+                exitIo();
             }
         }
 
@@ -203,12 +302,21 @@ class SocketPairSocket extends Socket {
 
         @Override
         public void write(byte[] b, int off, int len) throws IOException {
-            if (closed) throw new SocketException("Socket closed");
-            if (len == 0) return;
+            if (b == null) throw new NullPointerException("buffer is null");
+            if (off < 0 || len < 0 || off > b.length - len) {
+                throw new IndexOutOfBoundsException("invalid buffer offset/length");
+            }
+            if (len == 0) {
+                if (isClosed()) throw new SocketException("Socket closed");
+                return;
+            }
+            enterIo();
             try {
                 SynurangJni.nativeWriteFd(fd, b, off, len);
             } catch (FfiError e) {
                 throw new IOException(e.getMessage(), e);
+            } finally {
+                exitIo();
             }
         }
 

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <exception>
+#include <functional>
 #include <future>
 #include <limits>
 #include <memory>
@@ -22,8 +23,31 @@
 namespace synurang {
 
 using ModuleBytes = std::vector<std::uint8_t>;
+using IpcMetadataEntry = std::pair<std::string, ModuleBytes>;
+using IpcMetadata = std::vector<IpcMetadataEntry>;
 
 namespace module_detail {
+inline constexpr auto kMaxDeadlineOffset = std::chrono::hours(24 * 365 * 10);
+
+inline std::chrono::steady_clock::time_point clamp_deadline(std::chrono::milliseconds timeout) {
+    const auto now = std::chrono::steady_clock::now();
+    if (timeout.count() <= 0) return now;
+    const auto cap = std::chrono::duration_cast<std::chrono::milliseconds>(kMaxDeadlineOffset);
+    const auto max_room = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::time_point::max() - now);
+    const auto limit = std::min(cap, max_room);
+    return timeout >= limit ? now + limit : now + timeout;
+}
+
+inline std::chrono::steady_clock::time_point clamp_time_point(std::chrono::steady_clock::time_point tp) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto max_room = std::chrono::steady_clock::time_point::max() - now;
+    const auto cap = std::chrono::duration_cast<std::chrono::steady_clock::duration>(kMaxDeadlineOffset);
+    const auto limit = std::min(cap, max_room);
+    const auto max_tp = now + limit;
+    return tp > max_tp ? max_tp : tp;
+}
+
 struct Signal {
     std::mutex mutex;
     std::condition_variable changed;
@@ -32,7 +56,7 @@ struct Signal {
     void wake() { std::lock_guard<std::mutex> lock(mutex); ++generation; changed.notify_all(); }
     void wait(std::uint64_t seen, std::optional<std::chrono::steady_clock::time_point> deadline = {}) {
         std::unique_lock<std::mutex> lock(mutex);
-        if (deadline) changed.wait_until(lock, *deadline, [&] { return generation != seen; });
+        if (deadline) changed.wait_until(lock, clamp_time_point(*deadline), [&] { return generation != seen; });
         else changed.wait(lock, [&] { return generation != seen; });
     }
 };
@@ -41,22 +65,68 @@ struct Signal {
 class ModuleCancellationToken {
 public:
     void cancel() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        cancelled_.store(true, std::memory_order_release);
-        for (auto& weak : hosts_) if (auto signal = weak.lock()) signal->wake();
+        if (cancelled_.exchange(true, std::memory_order_acq_rel)) return;
+        std::vector<std::shared_ptr<module_detail::Signal>> signals;
+        std::vector<std::function<void()>> callbacks;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            hosts_.erase(std::remove_if(hosts_.begin(), hosts_.end(), [](const auto& host) { return host.expired(); }), hosts_.end());
+            for (const auto& weak : hosts_) if (auto signal = weak.lock()) signals.push_back(std::move(signal));
+            hosts_.clear();
+            callbacks.reserve(callbacks_.size());
+            for (auto& item : callbacks_) callbacks.push_back(std::move(item.second));
+            callbacks_.clear();
+        }
+        for (const auto& signal : signals) signal->wake();
+        for (const auto& cb : callbacks) {
+            if (cb) {
+                try { cb(); } catch (...) {}
+            }
+        }
     }
     bool is_cancelled() const { return cancelled_.load(std::memory_order_acquire); }
     void subscribe(const std::shared_ptr<module_detail::Signal>& signal) {
+        if (!signal) return;
+        bool already_cancelled = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            already_cancelled = cancelled_.load(std::memory_order_acquire);
+            if (!already_cancelled) {
+                hosts_.erase(std::remove_if(hosts_.begin(), hosts_.end(), [](const auto& host) { return host.expired(); }), hosts_.end());
+                for (const auto& host : hosts_) if (host.lock() == signal) return;
+                hosts_.push_back(signal);
+            }
+        }
+        if (already_cancelled) signal->wake();
+    }
+    std::uint64_t subscribe_callback(std::function<void()> callback) {
+        if (!callback) return 0;
+        std::uint64_t id = 0;
+        bool already_cancelled = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            already_cancelled = cancelled_.load(std::memory_order_acquire);
+            if (!already_cancelled) {
+                id = ++next_callback_id_;
+                callbacks_.emplace(id, std::move(callback));
+            }
+        }
+        if (already_cancelled) {
+            try { callback(); } catch (...) {}
+        }
+        return id;
+    }
+    void unsubscribe_callback(std::uint64_t id) {
+        if (id == 0) return;
         std::lock_guard<std::mutex> lock(mutex_);
-        hosts_.erase(std::remove_if(hosts_.begin(), hosts_.end(), [](const auto& host) { return host.expired(); }), hosts_.end());
-        for (const auto& host : hosts_) if (host.lock() == signal) return;
-        hosts_.push_back(signal);
-        if (is_cancelled()) signal->wake();
+        callbacks_.erase(id);
     }
 private:
     std::atomic_bool cancelled_{false};
     std::mutex mutex_;
     std::vector<std::weak_ptr<module_detail::Signal>> hosts_;
+    std::uint64_t next_callback_id_ = 0;
+    std::unordered_map<std::uint64_t, std::function<void()>> callbacks_;
 };
 
 class ModuleError : public std::runtime_error {
@@ -73,6 +143,7 @@ private:
 struct ModuleCallOptions {
     std::optional<std::chrono::milliseconds> timeout;
     std::shared_ptr<ModuleCancellationToken> cancelled;
+    IpcMetadata metadata;
 };
 
 class ModuleRequestClosedError : public std::runtime_error {
@@ -119,10 +190,7 @@ struct CallState {
         : host(std::move(host)), id(id), cancelled(options.cancelled) {
         if (cancelled) cancelled->subscribe(this->host->signal);
         if (options.timeout) {
-            const auto now = std::chrono::steady_clock::now();
-            const auto limit = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::time_point::max() - now);
-            deadline = *options.timeout >= limit ? std::chrono::steady_clock::time_point::max() : now + *options.timeout;
+            deadline = clamp_deadline(*options.timeout);
         }
     }
     ~CallState() noexcept { try { std::lock_guard<std::recursive_mutex> lock(host->mutex); close_locked(); } catch (...) {} }
@@ -346,19 +414,26 @@ public:
     // The caller owns a statically linked API table/code through host shutdown.
     static ModuleHost linked(const SynurangApi* api) { return from_pointer(synurang_host_linked(api, nullptr)); }
     ModuleCall open(const std::string& path, bool request_stream, bool response_stream,
-                    const ModuleCallOptions& options = {}) const {
+                    const ModuleCallOptions& options = {}, bool has_shape = true) const {
         if (options.timeout && options.timeout->count() < 0) throw std::invalid_argument("Negative call timeout");
         std::lock_guard<std::recursive_mutex> lock(state_->mutex);
         if (state_->closing) throw ModuleError(14, "Module is closed");
         SynurangCallOptions native{};
-        native.struct_size = sizeof(native);
-        native.request_stream = request_stream ? 1u : 0u;
-        native.response_stream = response_stream ? 1u : 0u;
-        native.timeout_ms = options.timeout ? static_cast<std::uint64_t>(options.timeout->count()) : UINT64_MAX;
-        const auto id = synurang_host_open(state_->pointer, path.c_str(), &native);
+        const SynurangCallOptions* native_ptr = nullptr;
+        if (has_shape) {
+            native.struct_size = sizeof(native);
+            native.request_stream = request_stream ? 1u : 0u;
+            native.response_stream = response_stream ? 1u : 0u;
+            native.timeout_ms = options.timeout ? static_cast<std::uint64_t>(options.timeout->count()) : UINT64_MAX;
+            native_ptr = &native;
+        }
+        const auto id = synurang_host_open(state_->pointer, path.c_str(), native_ptr);
         if (id == 0) throw ModuleError(13, "Module could not open call");
         try {
             auto call = std::make_shared<module_detail::CallState>(state_, id, options);
+            if (!has_shape && options.timeout && options.timeout->count() == 0) {
+                call->cancel_locked(4);
+            }
             state_->calls.emplace(id, call.get());
             state_->signal->wake();
             return ModuleCall(std::move(call));
@@ -366,8 +441,12 @@ public:
     }
     ModuleBytes unary(const std::string& path, const ModuleBytes& request, const ModuleCallOptions& options = {}) const {
         auto call = open(path, false, false, options);
-        call.send(request);
-        call.half_close();
+        try {
+            call.send(request);
+            call.half_close();
+        } catch (const ModuleRequestClosedError&) {
+            // Surface the server's immediate TERMINAL error from receive().
+        }
         auto response = call.receive();
         if (!response) throw ModuleError(13, "Missing unary response");
         if (call.receive()) throw ModuleError(13, "Multiple unary responses");

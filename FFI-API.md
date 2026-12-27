@@ -441,7 +441,7 @@ synurang-host = { ... }   # PluginHost, PluginStream
 prost = "0.12"            # encode_to_vec / decode
 ```
 
-The low-level `PluginHost` / `PluginStream` / `FfiError` path is protobuf-only. The current crate also bundles tonic-based process helpers in the same artifact.
+The low-level `PluginHost` / `PluginStream` / `FfiError` path is protobuf-only with zero gRPC dependencies. `synurang-host` uses Cargo feature flags (`plugin`, `module`, `ipc`) so callers can opt into the 1st-gen plugin loader, 2nd-gen `ModuleHost`, and zero-gRPC `SIPC` v1 IPC runtime independently.
 
 ### With codegen
 

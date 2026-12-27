@@ -1,11 +1,11 @@
 package io.github.ivere27.synurang;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.security.SecureRandom;
+import java.util.Locale;
 
 /**
  * Loads the synurang_jni native library with automatic extraction from JAR resources.
@@ -19,6 +19,16 @@ import java.nio.file.StandardCopyOption;
  */
 class NativeLibLoader {
     private static volatile boolean loaded;
+
+    static synchronized boolean tryLoad() {
+        if (loaded) return true;
+        try {
+            load();
+            return true;
+        } catch (UnsatisfiedLinkError e) {
+            return false;
+        }
+    }
 
     static synchronized void load() {
         if (loaded) return;
@@ -36,11 +46,18 @@ class NativeLibLoader {
         if (resource != null) {
             try (InputStream in = NativeLibLoader.class.getResourceAsStream(resource)) {
                 if (in != null) {
-                    Path tempDir = Files.createTempDirectory("synurang-jni-");
-                    File tempFile = new File(tempDir.toFile(), resourceFileName(resource));
+                    File tempDir = createTempDir("synurang-jni-");
+                    // deleteOnExit runs in LIFO order: register dir first, file second.
+                    tempDir.deleteOnExit();
+                    File tempFile = new File(tempDir, resourceFileName(resource));
                     tempFile.deleteOnExit();
-                    tempDir.toFile().deleteOnExit();
-                    Files.copy(in, tempFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                    try (FileOutputStream out = new FileOutputStream(tempFile)) {
+                        byte[] buf = new byte[8192];
+                        int n;
+                        while ((n = in.read(buf)) != -1) {
+                            out.write(buf, 0, n);
+                        }
+                    }
                     System.load(tempFile.getAbsolutePath());
                     loaded = true;
                     return;
@@ -53,6 +70,30 @@ class NativeLibLoader {
         // 3. Fallback: standard library path (Android, manual -Djava.library.path)
         System.loadLibrary("synurang_jni");
         loaded = true;
+    }
+
+    private static File createTempDir(String prefix) throws IOException {
+        String tmpDirProp = System.getProperty("java.io.tmpdir");
+        File baseDir = (tmpDirProp != null && !tmpDirProp.isEmpty()) ? new File(tmpDirProp) : null;
+        SecureRandom rng = new SecureRandom();
+        for (int attempt = 0; attempt < 32; attempt++) {
+            long token = rng.nextLong();
+            if (token == Long.MIN_VALUE) {
+                token = 0L;
+            }
+            String name = prefix + Long.toHexString(Math.abs(token));
+            File candidate = baseDir != null ? new File(baseDir, name) : new File(name);
+            if (candidate.mkdir()) {
+                candidate.setReadable(false, false);
+                candidate.setWritable(false, false);
+                candidate.setExecutable(false, false);
+                candidate.setReadable(true, true);
+                candidate.setWritable(true, true);
+                candidate.setExecutable(true, true);
+                return candidate;
+            }
+        }
+        throw new IOException("Failed to create temporary directory for native library");
     }
 
     private static String nativeResourcePath() {
@@ -77,7 +118,7 @@ class NativeLibLoader {
     }
 
     private static String detectOS() {
-        String name = System.getProperty("os.name", "").toLowerCase();
+        String name = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
         if (name.contains("linux")) return "linux";
         if (name.contains("mac") || name.contains("darwin")) return "macos";
         if (name.contains("win")) return "windows";
@@ -85,7 +126,7 @@ class NativeLibLoader {
     }
 
     private static String detectArch() {
-        String arch = System.getProperty("os.arch", "").toLowerCase();
+        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
         if (arch.equals("amd64") || arch.equals("x86_64")) return "x86_64";
         if (arch.equals("x86") || arch.equals("i386") || arch.equals("i686")) return "x86";
         if (arch.equals("arm") || arch.equals("armv7l") || arch.equals("armhf")) return "armv7";

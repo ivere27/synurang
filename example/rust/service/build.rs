@@ -1,10 +1,13 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_build::configure()
-        .build_server(true) 
+        .build_server(true)
         .build_client(true)
-
         .compile(
-            &["../../../example/api/example.proto", "../../../api/core.proto", "../../../api/cache.proto"],
+            &[
+                "../../../example/api/example.proto",
+                "../../../api/core.proto",
+                "../../../api/cache.proto",
+            ],
             &["../../../example/api", "../../../api"],
         )?;
     Ok(())

@@ -26,6 +26,11 @@ public class SynurangChannel extends Channel {
     public static ModuleChannel create(ModuleHost host) {
         return new ModuleChannel(host);
     }
+
+    /** Create a channel over any {@link CallTransport} (FFI module or SIPC IPC). */
+    public static ModuleChannel create(CallTransport transport) {
+        return new ModuleChannel(transport);
+    }
     private final PluginHost host;
     private final String serviceName;
 

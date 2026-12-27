@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'core.dart';
@@ -7,12 +8,36 @@ import 'core.dart';
 final class CallContext {
   final CancellationToken cancellation;
   final Duration? timeout;
-  CallContext._(this.cancellation, this.timeout);
+  final List<MetadataEntry> metadata;
+  final List<MetadataEntry> _trailers = [];
+  CallContext._(this.cancellation, this.timeout,
+      {List<MetadataEntry> metadata = const []})
+      : metadata = metadata.isEmpty ? const [] : List.unmodifiable(metadata);
   bool get isCancelled => cancellation.isCancelled;
   Future<void> get cancelled => cancellation.cancelled;
   void throwIfCancelled() {
     if (isCancelled) throw rpcStatus(1);
   }
+
+  Uint8List? metadataValue(String key) {
+    for (final entry in metadata) {
+      if (entry.key == key) return entry.value;
+    }
+    return null;
+  }
+
+  void setTrailer(String key, Uint8List value) =>
+      _trailers.add(MetadataEntry(key, Uint8List.fromList(value)));
+
+  void setTrailerText(String key, String value) =>
+      _trailers.add(MetadataEntry(key, Uint8List.fromList(utf8.encode(value))));
+
+  List<MetadataEntry> get trailers =>
+      _trailers.isEmpty ? const [] : List.unmodifiable(_trailers);
+}
+
+abstract interface class DirectByteCall implements ByteCall {
+  List<MetadataEntry> get trailers;
 }
 
 /// The provider side of a call. Completion of the registered handler publishes
@@ -63,18 +88,25 @@ final class InProcessTransport implements ModuleHost {
 
   @override
   Future<ByteCall> open(Method method,
-      {CallOptions options = const CallOptions()}) async {
+          {CallOptions options = const CallOptions()}) =>
+      openDirect(method, options: options, hasShape: true);
+
+  Future<DirectByteCall> openDirect(Method method,
+      {CallOptions options = const CallOptions(), bool hasShape = true}) async {
     if (_closed) throw RpcError(14, 'Host is closed');
     options.validate();
     _started = true;
     final registration = _methods[method.path];
-    final call = _InProcessCall(this, method, options);
+    final effectiveMethod =
+        (registration != null && !hasShape) ? registration.method : method;
+    final call = _InProcessCall(this, effectiveMethod, options);
     _calls.add(call);
     if (registration == null) {
       call._finish(RpcError(12, 'Unknown method ${method.path}'));
-    } else if (registration.method.requestStream != method.requestStream ||
-        registration.method.responseStream != method.responseStream) {
-      call._finish(RpcError(3, 'Method cardinality mismatch'));
+    } else if (hasShape &&
+        (registration.method.requestStream != method.requestStream ||
+            registration.method.responseStream != method.responseStream)) {
+      call._finish(RpcError(3, 'RPC cardinality does not match the service'));
     } else if (!call._finished) {
       unawaited(Future<void>(() async {
         try {
@@ -145,14 +177,19 @@ final class _Queue {
   }
 }
 
-final class _InProcessCall implements ByteCall {
+final class _InProcessCall implements DirectByteCall {
   final InProcessTransport host;
   final Method method;
   final CallOptions options;
   final _Queue input, output;
   final CancellationToken _cancellation = CancellationToken();
-  late final CallContext context =
-      CallContext._(_cancellation, options.timeout);
+  late final CallContext context = CallContext._(
+    _cancellation,
+    options.timeout,
+    metadata: options.metadata,
+  );
+  @override
+  List<MetadataEntry> get trailers => context.trailers;
   Timer? _timer;
   Future<void> _sendTail = Future.value();
   bool _finished = false, _released = false, _halfClosed = false;

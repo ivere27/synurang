@@ -1,13 +1,23 @@
-# Rust native module consumer
+# Rust native module & lightweight IPC host
 
-Enable the standalone module host without gRPC dependencies:
+Enable the standalone native module host or zero-gRPC stream/IPC runtime:
 
 ```toml
+# Native FFI module consumer only
 synurang-host = { path = "../synurang/crates/synurang-host", default-features = false, features = ["module"] }
+
+# Zero-gRPC SIPC v1 stream & IPC client/server only (UDS, Named Pipe, socketpair, TCP)
+synurang-host = { path = "../synurang/crates/synurang-host", default-features = false, features = ["ipc"] }
 ```
 
-The default features also expose the independent existing `PluginHost` and
-process/gRPC APIs. `ModuleHost` loads only the new `Synurang_GetApi` function
+Both `ModuleHost` and `IpcClient` implement the same `synurang_host::Transport`
+trait, so generated `mode=client` stubs (`<Service>Client<T: Transport>`) run
+unchanged over FFI, N:1 local daemons, 1:1 spawned child processes, or TCP/TLS.
+See [IPC-RUNTIME.md](../../IPC-RUNTIME.md) for the wire protocol and migration
+from 1st-gen `ProcessHost`. The `plugin` feature preserves the 1st-gen
+runtime-free `PluginHost` FFI API.
+
+`ModuleHost` loads only the new `Synurang_GetApi` function
 table and does not depend on the C runtime or its loader shim. It can consume
 modules implemented in C, C++, Rust, Go, or another implementation of that ABI.
 

@@ -9,6 +9,8 @@
 
   <ItemGroup>
     <ProjectReference Include="../../../csharp/Synurang/Synurang.csproj" />
+    <ProjectReference Include="../../../csharp/Synurang.Call/Synurang.Call.csproj" />
+    <ProjectReference Include="../../../csharp/Synurang.Call.Grpc/Synurang.Call.Grpc.csproj" />
   </ItemGroup>
 
 </Project>

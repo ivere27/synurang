@@ -13,8 +13,8 @@
 use prost::Message;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_ulonglong, CStr};
-use std::sync::{Arc, Mutex};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub mod media {
@@ -143,7 +143,9 @@ fn draw_waveform_on_y_plane(y_plane: &mut [u8], width: usize, height: usize, str
         let bar_half = (amp * half_h as f32 * 2.7) as usize;
         if bar_half == 0 {
             for col in x_start..x_start + bar_fill {
-                if col >= width { break; }
+                if col >= width {
+                    break;
+                }
                 let off = wave_mid * stride + col;
                 if off < y_plane.len() {
                     y_plane[off] = 80;
@@ -154,7 +156,9 @@ fn draw_waveform_on_y_plane(y_plane: &mut [u8], width: usize, height: usize, str
         let y_top = wave_mid.saturating_sub(bar_half).max(wave_top);
         let y_bot = (wave_mid + bar_half).min(wave_bot - 1);
         for col in x_start..x_start + bar_fill {
-            if col >= width { break; }
+            if col >= width {
+                break;
+            }
             for row in y_top..=y_bot {
                 let off = row * stride + col;
                 if off < y_plane.len() {
@@ -250,8 +254,13 @@ fn handle_process_frames(rx: mpsc::Receiver<Vec<u8>>, tx: mpsc::Sender<Vec<u8>>)
                 // Kotlin keeps the Image alive until we return the result.
                 let w = frame.width as usize;
                 let h = frame.height as usize;
-                let stride = if frame.row_stride > 0 { frame.row_stride as usize } else { w };
-                let y_plane = unsafe { std::slice::from_raw_parts_mut(ptr, frame.data_size as usize) };
+                let stride = if frame.row_stride > 0 {
+                    frame.row_stride as usize
+                } else {
+                    w
+                };
+                let y_plane =
+                    unsafe { std::slice::from_raw_parts_mut(ptr, frame.data_size as usize) };
                 process_frame_inplace(y_plane, w, h, stride);
                 draw_waveform_on_y_plane(y_plane, w, h, stride);
             }
@@ -363,7 +372,9 @@ pub extern "C" fn Synurang_Invoke_MediaProcessor(
 ) -> *mut c_char {
     // MediaProcessor only supports streaming RPCs
     let msg = b"\x01MediaProcessor only supports streaming RPCs";
-    unsafe { *resp_len = msg.len() as c_int; }
+    unsafe {
+        *resp_len = msg.len() as c_int;
+    }
     alloc_c_bytes(msg)
 }
 
@@ -377,10 +388,14 @@ pub extern "C" fn Synurang_Stream_MediaProcessor_Open(method: *mut c_char) -> c_
     // Start handler thread based on method
     match method_str.as_str() {
         "/media.v1.MediaProcessor/ProcessFrames" => {
-            std::thread::spawn(move || handle_process_frames(send_to_handler_rx, recv_from_handler_tx));
+            std::thread::spawn(move || {
+                handle_process_frames(send_to_handler_rx, recv_from_handler_tx)
+            });
         }
         "/media.v1.MediaProcessor/ProcessAudio" => {
-            std::thread::spawn(move || handle_process_audio(send_to_handler_rx, recv_from_handler_tx));
+            std::thread::spawn(move || {
+                handle_process_audio(send_to_handler_rx, recv_from_handler_tx)
+            });
         }
         _ => return 0,
     }
@@ -388,10 +403,13 @@ pub extern "C" fn Synurang_Stream_MediaProcessor_Open(method: *mut c_char) -> c_
     with_streams(|counter, map| {
         *counter += 1;
         let id = *counter;
-        map.insert(id, StreamState {
-            send_tx: Some(send_to_handler_tx),
-            recv_rx: Arc::new(Mutex::new(recv_from_handler_rx)),
-        });
+        map.insert(
+            id,
+            StreamState {
+                send_tx: Some(send_to_handler_tx),
+                recv_rx: Arc::new(Mutex::new(recv_from_handler_rx)),
+            },
+        );
         id as c_ulonglong
     })
 }
@@ -431,9 +449,7 @@ pub extern "C" fn Synurang_Stream_Recv(
     status: *mut c_int,
 ) -> *mut c_char {
     // Clone the Arc to release the global STREAMS lock before blocking on recv
-    let rx = with_streams(|_, map| {
-        map.get(&(handle as u64)).map(|s| s.recv_rx.clone())
-    });
+    let rx = with_streams(|_, map| map.get(&(handle as u64)).map(|s| s.recv_rx.clone()));
 
     let result = match rx {
         Some(rx) => {

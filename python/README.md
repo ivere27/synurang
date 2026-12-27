@@ -95,3 +95,11 @@ Run native conformance after building the modules:
 ```sh
 bash test/call/test_python.sh /tmp/call-tests /path/to/c_module.so /path/to/rust_module.so
 ```
+
+## Lightweight Stream & IPC (`synurang.ipc`)
+
+The same generated `GreeterClient` and `GreeterAsyncClient` work unchanged over
+`IpcClient` / `AsyncIpcClient` (`unix://`, `pipe://` on Windows via zero-dep
+`ctypes`, `tcp://`, or 1:1 `spawn` via `socketpair`/Named Pipe), and Python
+services can be served directly with `IpcServer`.
+See [IPC-RUNTIME.md](../IPC-RUNTIME.md) for protocol and cross-language usage.

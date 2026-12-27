@@ -4,7 +4,9 @@
 
 use crate::{Error, FfiError, Result};
 use std::collections::HashMap;
-use std::ffi::{CStr, CString};
+#[cfg(unix)]
+use std::ffi::CStr;
+use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -153,7 +155,7 @@ impl PluginHost {
 
         Ok(Self {
             handle,
-            free_ptr: unsafe { std::mem::transmute(free_ptr) },
+            free_ptr: unsafe { std::mem::transmute::<*mut libc::c_void, FreeFunc>(free_ptr) },
             invokers: Mutex::new(HashMap::new()),
             stream_openers: Mutex::new(HashMap::new()),
             stream_funcs: Mutex::new(None),
@@ -169,8 +171,8 @@ impl PluginHost {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use windows::core::PCWSTR;
-        use windows::Win32::Foundation::GetLastError;
-        use windows::Win32::System::LibraryLoader::{FreeLibrary, GetProcAddress, LoadLibraryW};
+        use windows::Win32::Foundation::{FreeLibrary, GetLastError};
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
         // Convert path to UTF-16 with null terminator
         let wide_path: Vec<u16> = OsStr::new(path)
@@ -193,13 +195,17 @@ impl PluginHost {
             )
         };
         if free_ptr.is_none() {
-            unsafe { FreeLibrary(handle) };
+            let _ = unsafe { FreeLibrary(handle) };
             return Err(Error::SymbolNotFound("Synurang_Free".into()));
         }
 
         Ok(Self {
             handle,
-            free_ptr: unsafe { std::mem::transmute(free_ptr.unwrap()) },
+            free_ptr: unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, FreeFunc>(
+                    free_ptr.unwrap(),
+                )
+            },
             invokers: Mutex::new(HashMap::new()),
             stream_openers: Mutex::new(HashMap::new()),
             stream_funcs: Mutex::new(None),
@@ -279,7 +285,8 @@ impl PluginHost {
         let ptr = self.lookup_symbol(&sym_name)?;
 
         let mut invokers = self.invokers.lock().unwrap();
-        let func: InvokeFunc = unsafe { std::mem::transmute(ptr) };
+        let func: InvokeFunc =
+            unsafe { std::mem::transmute::<*mut std::ffi::c_void, InvokeFunc>(ptr) };
         invokers.insert(service_name.to_string(), func);
         Ok(func)
     }
@@ -353,10 +360,12 @@ impl PluginHost {
         let close = self.lookup_symbol("Synurang_Stream_Close")?;
 
         *funcs = Some(StreamFuncs {
-            send: unsafe { std::mem::transmute(send) },
-            recv: unsafe { std::mem::transmute(recv) },
-            close_send: unsafe { std::mem::transmute(close_send) },
-            close: unsafe { std::mem::transmute(close) },
+            send: unsafe { std::mem::transmute::<*mut std::ffi::c_void, StreamSendFunc>(send) },
+            recv: unsafe { std::mem::transmute::<*mut std::ffi::c_void, StreamRecvFunc>(recv) },
+            close_send: unsafe {
+                std::mem::transmute::<*mut std::ffi::c_void, StreamCloseSendFunc>(close_send)
+            },
+            close: unsafe { std::mem::transmute::<*mut std::ffi::c_void, StreamCloseFunc>(close) },
         });
 
         Ok(())
@@ -374,7 +383,8 @@ impl PluginHost {
         let ptr = self.lookup_symbol(&sym_name)?;
 
         let mut openers = self.stream_openers.lock().unwrap();
-        let func: StreamOpenFunc = unsafe { std::mem::transmute(ptr) };
+        let func: StreamOpenFunc =
+            unsafe { std::mem::transmute::<*mut std::ffi::c_void, StreamOpenFunc>(ptr) };
         openers.insert(service_name.to_string(), func);
         Ok(func)
     }
@@ -437,9 +447,7 @@ impl PluginHost {
         }
 
         #[cfg(windows)]
-        unsafe {
-            windows::Win32::System::LibraryLoader::FreeLibrary(self.handle);
-        }
+        let _ = unsafe { windows::Win32::Foundation::FreeLibrary(self.handle) };
     }
 }
 
