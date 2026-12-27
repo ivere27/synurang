@@ -202,7 +202,7 @@ private func runClientSuite(_ client: IpcClient) async throws {
         responseStream: false,
         options: ModuleCallOptions(metadata: [
             .text("x-client-tag", "swift"),
-            ModuleMetadataEntry(key: "x-bin-tag-bin", value: binTag),
+            IpcMetadataEntry(key: "x-bin-tag-bin", value: binTag),
         ])
     )
     try await mdCall.send(try encodeValue(7))

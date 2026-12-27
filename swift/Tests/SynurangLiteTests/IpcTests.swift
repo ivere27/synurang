@@ -231,7 +231,7 @@ private func registerCalls(_ server: IpcServer) {
 
 private func makeTempDir() throws -> String {
     let dir = FileManager.default.temporaryDirectory
-        .appendingPathComponent("synurang-swift-ipc-\(UUID().uuidString)")
+        .appendingPathComponent("sy-\(UUID().uuidString.prefix(8))")
         .path
     try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
     return dir

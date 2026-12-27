@@ -943,7 +943,7 @@ static void test_limits_extreme_timeout_and_slowloris_stop() {
 #ifndef _WIN32
 static void test_unix_active_socket_and_inode_guard() {
     auto tmp = std::filesystem::temp_directory_path() /
-               ("synurang-cpp-uds-guard-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+               ("sy-cg-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(tmp);
     struct Cleanup {
         std::filesystem::path p;

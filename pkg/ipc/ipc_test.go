@@ -1336,7 +1336,12 @@ func TestIPCEndpointValidationAndLiveUDSProtection(t *testing.T) {
 		return
 	}
 
-	dir := t.TempDir()
+	// Use a short temp dir so Unix socket paths stay well below macOS's 104-byte sun_path limit.
+	dir, err := os.MkdirTemp("", "sy-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 
 	// Regular file must NOT be unlinked (code 9)
 	regFile := filepath.Join(dir, "not-a-socket")
