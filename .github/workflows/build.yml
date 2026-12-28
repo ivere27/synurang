@@ -171,8 +171,8 @@ jobs:
             target: aarch64-unknown-linux-musl
           - os: windows-2022
             target: x86_64-pc-windows-msvc
-          - os: macos-15
-            target: aarch64-apple-darwin
+          # Keep macOS arm64 on a single runner (test-ipc-macos builds & packages
+          # aarch64-apple-darwin inline) to avoid duplicate macos-15 allocation timeouts.
           - os: macos-15-intel
             target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
@@ -598,20 +598,22 @@ jobs:
           make build_process_all run_process_multilang
 
   test-ipc-macos:
-    name: macOS Darwin SIPC v1 tests
+    name: macOS Darwin SIPC v1 tests & codegen (aarch64-apple-darwin)
     needs: [preflight]
     if: ${{ !cancelled() && needs.preflight.result == 'success' }}
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: test-ipc-macos-${{ runner.os }}
           workspaces: |
+            cmd/protoc-gen-synurang-ffi -> target
             crates/synurang-call -> target
             crates/synurang-host -> target
       - uses: actions/setup-go@v5
@@ -626,6 +628,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
+      - uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
+        with:
+          version: '29.3'
+          repo-token: ${{ github.token }}
       - uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
@@ -644,6 +650,44 @@ jobs:
           bash test/java/run_ipc_test.sh
           bash test/cpp/run_ipc_test.sh
           swift test --package-path swift --filter IpcTests
+
+      - name: Run protoc-gen-synurang-ffi unit tests
+        run: cargo test --locked --manifest-path cmd/protoc-gen-synurang-ffi/Cargo.toml
+
+      - name: Build protoc-gen-synurang-ffi release binary (aarch64-apple-darwin)
+        shell: bash
+        env:
+          TARGET: aarch64-apple-darwin
+          CARGO_INCREMENTAL: '0'
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=."
+          cargo build --release --locked \
+            --manifest-path cmd/protoc-gen-synurang-ffi/Cargo.toml \
+            --target "${TARGET}"
+
+      - name: Verify binary, run protoc smoke test, and package archive (aarch64-apple-darwin)
+        shell: bash
+        env:
+          TARGET: aarch64-apple-darwin
+          PROJECT_VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          bin="cmd/protoc-gen-synurang-ffi/target/${TARGET}/release/protoc-gen-synurang-ffi"
+          if [[ ! -f "$bin" ]]; then
+            bin="target/${TARGET}/release/protoc-gen-synurang-ffi"
+          fi
+          python scripts/release.py package-codegen \
+            --target "${TARGET}" \
+            --version "${PROJECT_VERSION}" \
+            --binary "$bin" \
+            --out dist/codegen \
+            --smoke-test
+
+      - name: Upload codegen archive (aarch64-apple-darwin)
+        uses: actions/upload-artifact@v4
+        with:
+          name: codegen-aarch64-apple-darwin
+          path: dist/codegen/*
+          if-no-files-found: error
 
   test-ipc-windows:
     name: Windows Named Pipe SIPC v1 tests
