@@ -94,8 +94,10 @@ bash test/call/test_java.sh /tmp/call-tests /path/to/c_module.so /path/to/rust_m
 
 `IpcClient` implements `CallTransport` with zero JNI required for `tcp://` and
 reflective Java 16+ `unix://` connections. On Unix, `IpcClient.spawn` uses JNI
-`socketpair` (`fd:3`) when `libsynurang_jni` is loaded, falling back to a `0700`
-temp-dir UDS (or loopback `tcp://` on Windows). `pipe://` is rejected with code `12`:
+`socketpair` (`fd:3`) when `libsynurang_jni` is loaded and neither
+`workingDirectory` nor custom `environment` options are set, otherwise falling
+back to a `0700` temp-dir UDS (or loopback `tcp://` on Windows). `pipe://` is
+rejected with code `12`:
 
 ```java
 try (IpcProcess proc = IpcClient.spawn(Collections.singletonList("./child-process"))) {
