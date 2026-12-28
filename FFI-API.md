@@ -707,8 +707,10 @@ stream.close();
 ## Python (3.10+)
 
 Python 2 is not supported. The Python package provides transport-neutral
-clients, an in-process plugin/FFI host, and an optional remote gRPC transport;
-it does not currently provide a Python plugin server or process host. Its core
+clients, an in-process plugin/FFI host, an optional remote gRPC transport, and
+the zero-gRPC `synurang.ipc` runtime (`IpcClient` / `AsyncIpcClient` /
+`IpcServer`, including 1:1 `spawn()`). It does not currently provide a 1st-gen
+Python FFI plugin server. Its core
 `ctypes` runtime and generated protobuf-lite messages use only the Python
 standard library. Python message generation currently targets proto3 schemas.
 

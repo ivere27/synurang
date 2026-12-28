@@ -86,7 +86,7 @@ repeat count times:
    - Unary & client-streaming RPCs must produce exactly one response `MESSAGE` before `TERMINAL(0)`; otherwise `13 = INTERNAL`.
    - A response `MESSAGE` followed by `TERMINAL(code != 0)` is an error; unary callers always observe `TERMINAL` before returning success.
    - `TERMINAL.code`: `0` is `OK`; non-OK status codes are normalized to `1..=16` (any non-zero code outside `1..=16` maps to `2 = UNKNOWN`).
-   - `TERMINAL.details` carries the standard `core.v1.Error` protobuf (`field 1: int32 code`, `field 2: string message`, `field 3: int32 grpc_code`), identical to the FFI/WASM module ABI. If serialized `TERMINAL` error details and trailers exceed `max_frame_payload`, the server falls back to sending a minimal `TERMINAL` frame (without oversized details/trailers) so the call always terminates cleanly instead of hanging or dropping the connection.
+   - `TERMINAL.details` carries the standard `core.v1.Error` protobuf (`field 1: int32 code`, `field 2: string message`, `field 3: int32 grpc_code`), identical to the FFI/WASM module ABI. If serialized `TERMINAL` error details and trailers exceed `max_frame_payload`, the server falls back to sending a `TERMINAL` frame with status `13` (`INTERNAL`), a short fallback `core.v1.Error` message, and empty trailers (or raw `[13, 0, 0, 0, 0]` in Rust if even the fallback exceeds `max_frame_payload`) so the call always terminates cleanly instead of hanging or dropping the connection.
 3. **Graceful Drain (`GOAWAY`)**:
    - When shutting down gracefully, the server sends `GOAWAY(reason=0)` on active connections and stops accepting new `OPEN` frames (rejecting any late `OPEN` with `14 = UNAVAILABLE`) while letting in-flight calls complete.
    - `GOAWAY(reason=1)` indicates immediate forced shutdown; clients fail in-flight calls with `14 = UNAVAILABLE`.
@@ -111,7 +111,7 @@ All 9 languages share the same URI schemes:
 
 When a parent spawns a child process via `spawn(exe, args)`:
 
-- **Unix**: Rust, Go, TypeScript, Python, C++, Swift, and JNI-enabled Java create `socketpair(AF_UNIX, SOCK_STREAM)`, pass the child socket on FD 3 (or an inherited FD), and set `SYNURANG_IPC=fd:<N>`. C# (`SpawnAsync`), pure-Java (without JNI), and pure-Dart create a `0700` temp-dir `unix://` socket and pass `SYNURANG_IPC=unix://<path>` (while their child servers — including C# `ServeChildAsync` — accept `fd:<N>`, `unix://`, `pipe:` where supported, and `tcp://`).
+- **Unix**: Rust, Go, TypeScript, Python, C++, Swift, and JNI-enabled Java (when no custom `workingDirectory` or `environment` options are set) create `socketpair(AF_UNIX, SOCK_STREAM)`, pass the child socket on FD 3 (or an inherited FD), and set `SYNURANG_IPC=fd:<N>`. C# (`SpawnAsync`), pure-Java (without JNI, or when `workingDirectory` / custom `environment` is set), and pure-Dart create a `0700` temp-dir `unix://` socket and pass `SYNURANG_IPC=unix://<path>` (while their child servers — including C# `ServeChildAsync` — accept `fd:<N>`, `unix://`, `pipe:` where supported, and `tcp://`).
 - **Windows**: Rust, Go, TypeScript, Python, C#, and C++ create a unique named pipe `\\.\pipe\synurang-ipc-<unique-id>` (128-bit random hex on Go, C#, Python, Rust, and C++; 96-bit random hex on TypeScript), set `SYNURANG_IPC=pipe:\\.\pipe\synurang-ipc-<unique-id>`, spawn the child, and wait for connection (polling child exit for early-exit detection). Pure-Dart and Java bind loopback `tcp://127.0.0.1:0` and pass `SYNURANG_IPC=tcp://127.0.0.1:<port>`.
 - **Child**: Calls `serve_child` / `ServeChild` / `serveChild` / `ServeChildAsync`, which reads `SYNURANG_IPC` (accepting `fd:<N>`, plain `<N>`, `pipe:<name>`, `pipe://<name>`, `unix://<path>`, or `tcp://<addr>`) and serves until EOF or shutdown.
 
@@ -340,3 +340,15 @@ await proc.close()
 | `ProcessHost::start(exe, args)` + `grpc++` (`AddInsecureChannelFromFd`) | `synurang::IpcClient::spawn(exe, args)` (zero-gRPC, header-only C++17) |
 | `SYNURANG_PORT:<port>` stdout handshake | `SYNURANG_IPC=fd:<N>` / `pipe:<name>` / `tcp://...` + `server.serve_child()` |
 | N/A (1:1 child only) | `server.listen("unix://..." | "pipe://..." | "tcp://...")` + `IpcClient::connect(...)` |
+
+---
+
+## Verification
+
+```sh
+# Run per-language IPC suites and the cross-language E2E matrix:
+make test_ipc
+
+# Or run only the cross-language E2E matrix directly:
+bash test/ipc/run_e2e.sh
+```

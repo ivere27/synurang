@@ -95,7 +95,7 @@ All four gRPC patterns work: unary, server streaming, client streaming, and bidi
 |-----------|-------------|----------|
 | **FFI (source)** | Compile Go into app | Embedded backend |
 | **FFI (plugin)** | Load `.so` at runtime | Proprietary / in-process microservices |
-| **Process Mode** | Parent-Child IPC | Sidecar processes, isolation, privileges |
+| **Process Mode (IPC)** | `SIPC` v1 over UDS, Named Pipes, `socketpair`, TCP/custom streams | N:1 local daemons, 1:1 sidecars, isolation, privileges |
 | **TCP/UDS** | Standard network gRPC | Debugging, distributed |
 
 FFI and TCP/UDS run simultaneously on the same server.
@@ -109,12 +109,12 @@ kind of output. Omitting `lang` preserves the legacy combined Go/Dart output.
 | Language | Mode | Output | Description |
 |----------|------|--------|-------------|
 | c / cpp | `module` | `_lite.h/.c` + `_ffi.h/.c` | Async callback provider, native and direct Clang WASM |
-| rust | `module` | `_ffi.rs` | Async Future/Waker provider, native, WASM, and `IpcServer` |
+| rust | `module` | `_ffi.rs` | Async Future/Waker provider traits/registration (native, WASM, or `IpcServer`) |
 | rust | `client` | `_client.rs` | Typed async client over any `synurang_host::Transport` (FFI or IPC/TCP) |
-| go | `module` | `_ffi.pb.go` | Goroutine/context provider, native, Go WASM, `pkg/ipc`, and `callgrpc.NewServer` |
+| go | `module` | `_ffi.pb.go` | Goroutine/context provider registration (native, Go WASM, `pkg/ipc`, or `callgrpc.NewServer`) |
 | go | `client` | `_client.pb.go` | Zero-gRPC typed client over any `call.Transport` (FFI or IPC/TCP) |
 | typescript | `client` | `_ffi.ts` + `_lite.ts` + runtime | Promise/stream client over native, WASM or workers |
-| dart / java / csharp / python / swift | `client` | Typed client and language-appropriate codecs | New call host; see the [capability table](CALL-RUNTIME.md#generator-capabilities) |
+| dart / java / csharp / python / swift | `client` | `_client.<ext>` (`<Service>Client.java` for Java) + language-appropriate codecs | New call host (`ModuleHost` / `IpcClient`); see the [capability table](CALL-RUNTIME.md#generator-capabilities) |
 | go | *(default)* | `_ffi.pb.go` | gRPC FFI client/server bindings |
 | dart | *(default)* | `_ffi.pb.dart` | Dart FFI client |
 | cpp | *(default)* | `_ffi.h` | C++ FFI host header |
@@ -196,7 +196,7 @@ Parent spawns child process (or connects to an N:1 daemon / TCP server) over the
 | C++17 | `unix://` / `socketpair` (`fd:3`) | `pipe://` (overlapped named pipe) | `tcp://` |
 | Swift | `unix://` / `socketpair` (`fd:3`) | — | `tcp://` |
 
-> **Note:** Spawned children receive `SYNURANG_IPC` (`fd:<N>`, `pipe:<name>`, `unix://<path>`, or `tcp://<host>:<port>`) and call `serve_child` / `ServeChild` / `serveChild`. 1st-gen `PluginHost` FFI remains preserved across all languages.
+> **Note:** Spawned children receive `SYNURANG_IPC` (`fd:<N>`, `pipe:<name>`, `unix://<path>`, or `tcp://<host>:<port>`) and call `serve_child` / `ServeChild` / `serveChild` / `ServeChildAsync`. 1st-gen `PluginHost` FFI remains preserved across all languages.
 
 ---
 
@@ -647,7 +647,7 @@ The lite module emits compact field declarations and expands them once when the 
 
 The host bridges to the plugin ABI (a native addon, koffi, a wasm module, ...): `invoke(serviceName, methodName, data)`, and for streaming methods `openStream(serviceName, methodName)` returning `send`/`recv`/`closeSend`/`close`. Each may return a value or a promise. For an error payload, throw `FfiError.fromPayload(payload)`: the call fails with `code` set to `grpc_code` (`UNKNOWN` when unset), `details` set to the message, and the `core.v1.Error` in the standard `grpc-status-details-bin` trailer. `FfiError.fromStatus(err)` decodes that trailer over FFI, and also over the network when the server attaches the error with `status.WithDetails`. The plugin ABI carries no metadata, so outgoing metadata is ignored and responses carry none. `test/typescript/grpc_plugin_e2e.ts` implements a koffi host and runs one client against both the Go plugin and a Go gRPC server.
 
-**Python 3.10+**: `--synurang-ffi_opt=lang=python` (or `lang=py`). Generates dependency-free `_lite.py` protobuf message classes and a transport-neutral `_ffi.py` service client for proto3 schemas. The generated `ServiceClient` accepts `FfiTransport` for an in-process shared library, `IpcClient` / `AsyncIpcClient` (`SIPC` v1 IPC over `unix://`, Windows `pipe://`, `tcp://`, or 1:1 `spawn()`), or the optional synchronous `GrpcTransport` for a remote server; the existing `ServiceFfi(PluginHost)` form remains available. All four RPC cardinalities are supported, and `IpcServer` serves Python IPC/TCP endpoints. `mode=lite` emits only messages. No `google.protobuf` runtime or `protoc --python_out` step is needed. Python 2 is not supported. Python does not currently provide a 1st-gen FFI plugin server.
+**Python 3.10+**: `--synurang-ffi_opt=lang=python` (or `lang=py`). Default mode generates dependency-free `_lite.py` protobuf message classes and a transport-neutral `_ffi.py` service client (`RpcTransport`) for proto3 schemas; its `ServiceClient` accepts `FfiTransport` for an in-process shared library or the optional synchronous `GrpcTransport` for a remote server, and the existing `ServiceFfi(PluginHost)` form remains available. For the 2nd-gen call runtime and `SIPC` v1 IPC (`unix://`, Windows `pipe://`, `tcp://`, or 1:1 `spawn()`), generate with `mode=client` (`_client.py`): its `ServiceClient` / `ServiceAsyncClient` accept `ModuleHost` / `AsyncModuleHost` as well as `IpcClient` / `AsyncIpcClient`, and `IpcServer` serves Python IPC/TCP endpoints. All four RPC cardinalities are supported. `mode=lite` emits only messages. No `google.protobuf` runtime or `protoc --python_out` step is needed. Python 2 is not supported. Python does not currently provide a 1st-gen FFI plugin server.
 
 #### C# .NET Version Compatibility
 
