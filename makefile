@@ -57,15 +57,7 @@ DESKTOP_GROUP_ID ?= io.github.ivere27
 DESKTOP_ARTIFACT_ID_CORE ?= synurang-desktop
 DESKTOP_ARTIFACT_ID_GRPC ?= synurang-desktop-grpc
 
-# Rust protoc generator release bundles
-CODEGEN_DOCKER_IMAGE ?= synurang-codegen-release:latest
-CODEGEN_DOCKER_PLATFORM ?= linux/amd64
-CODEGEN_VERSION ?=
-CODEGEN_TARGETS ?= x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu
-CODEGEN_GITHUB_REPO ?= ivere27/synurang
-CODEGEN_DIST_DIR ?= $(CURRENT_DIR)/dist/codegen
-
-.PHONY: all proto shared_linux shared_android shared_plugin clean test test_go test_dart test_cpp test_rust test_csharp test_csharp_gen test_csharp_ffi test_swift test_swift_gen test_python test_python_gen test_python_grpc test_host_python test_codegen test_c_lite_gen test_c_ffi_gen test_c_runtime test_lite_codegen_edges test_ffi_csharp test_ffi_python test_plugin test_plugin_race test_call_runtime test_call_all test_ipc run ffigen benchmark build_server build_plugin build_plugin_host build_jni build_java build_csharp test_host_java test_host_csharp test_host_swift run_android_java build_process_go_android test_ffi test_ffi_go test_ffi_cpp test_ffi_rust test_ffi_java test_ffi_dart test_bruteforce_plugin test_bruteforce_plugin_go test_bruteforce_cpp test_bruteforce_plugin_cpp test_bruteforce_rust test_bruteforce_plugin_rust build_brute_all test_bruteforce_dart test_bruteforce_hybrid_dart test_bruteforce_java test_bruteforce_hybrid_java test_bruteforce_csharp test_bruteforce_hybrid_csharp test_bruteforce_swift test_bruteforce_hybrid_swift build_host_csharp_brute build_process_tcp_child test_bruteforce download_grpc_jars test_native_wasm_gen test_typescript_gen test_typescript_grpc_plugin docker_android_aar_image docker_android_aar docker_android_aar_debug publish_maven publish_maven_release docker_desktop_jar_image docker_desktop_jar docker_codegen_image docker_codegen publish_github publish_github_codegen check_versions test_release
+.PHONY: all proto shared_linux shared_android shared_plugin clean test test_go test_dart test_cpp test_rust test_csharp test_csharp_gen test_csharp_ffi test_swift test_swift_gen test_python test_python_gen test_python_grpc test_host_python test_codegen test_c_lite_gen test_c_ffi_gen test_c_runtime test_lite_codegen_edges test_ffi_csharp test_ffi_python test_plugin test_plugin_race test_call_runtime test_call_all test_ipc run ffigen benchmark build_server build_plugin build_plugin_host build_jni build_java build_csharp test_host_java test_host_csharp test_host_swift run_android_java build_process_go_android test_ffi test_ffi_go test_ffi_cpp test_ffi_rust test_ffi_java test_ffi_dart test_bruteforce_plugin test_bruteforce_plugin_go test_bruteforce_cpp test_bruteforce_plugin_cpp test_bruteforce_rust test_bruteforce_plugin_rust build_brute_all test_bruteforce_dart test_bruteforce_hybrid_dart test_bruteforce_java test_bruteforce_hybrid_java test_bruteforce_csharp test_bruteforce_hybrid_csharp test_bruteforce_swift test_bruteforce_hybrid_swift build_host_csharp_brute build_process_tcp_child test_bruteforce download_grpc_jars test_native_wasm_gen test_typescript_gen test_typescript_grpc_plugin docker_android_aar_image docker_android_aar docker_android_aar_debug publish_maven publish_maven_release docker_desktop_jar_image docker_desktop_jar check_versions test_release
 
 # =============================================================================
 # Default Target
@@ -341,36 +333,6 @@ docker_desktop_jar: docker_desktop_jar_image
 	@echo "Desktop JAR artifacts: dist/maven/"
 
 # =============================================================================
-# Rust protoc generator release (Docker + GitHub Releases)
-# =============================================================================
-docker_codegen_image:
-	@echo "Building Docker image for Rust code generator releases..."
-	docker build --platform "$(CODEGEN_DOCKER_PLATFORM)" \
-		-t "$(CODEGEN_DOCKER_IMAGE)" -f Dockerfile.codegen .
-
-docker_codegen:
-	@test -n "$(CODEGEN_VERSION)" || { \
-		echo "Error: CODEGEN_VERSION is required (for example: make docker_codegen CODEGEN_VERSION=0.8.2)."; \
-		exit 1; \
-	}
-	CODEGEN_VERSION="$(CODEGEN_VERSION)" \
-	CODEGEN_TARGETS="$(CODEGEN_TARGETS)" \
-	CODEGEN_DOCKER_IMAGE="$(CODEGEN_DOCKER_IMAGE)" \
-	CODEGEN_DOCKER_PLATFORM="$(CODEGEN_DOCKER_PLATFORM)" \
-	CODEGEN_DIST_DIR="$(CODEGEN_DIST_DIR)" \
-		bash docker/build_codegen_release.sh
-
-publish_github_codegen:
-	CODEGEN_VERSION="$(CODEGEN_VERSION)" \
-	CODEGEN_TARGETS="$(CODEGEN_TARGETS)" \
-	CODEGEN_DOCKER_IMAGE="$(CODEGEN_DOCKER_IMAGE)" \
-	CODEGEN_DOCKER_PLATFORM="$(CODEGEN_DOCKER_PLATFORM)" \
-	CODEGEN_DIST_DIR="$(CODEGEN_DIST_DIR)" \
-	CODEGEN_GITHUB_REPO="$(CODEGEN_GITHUB_REPO)" \
-		bash docker/publish_codegen_release.sh
-
-publish_github: publish_github_codegen
-
 # Plugin Shared Library (for test/plugin)
 shared_plugin:
 	@echo "Building plugin shared library..."
@@ -1208,8 +1170,6 @@ help:
 	@echo "  docker_android_aar_debug - Build debug core + grpc AARs into dist/maven"
 	@echo "  docker_desktop_jar_image - Build Docker image for desktop JAR packaging"
 	@echo "  docker_desktop_jar - Build desktop JARs (JNI natives + classes) into dist/maven"
-	@echo "  docker_codegen    - Build Rust generator release archives (requires CODEGEN_VERSION)"
-	@echo "  publish_github_codegen - Build and upload generator archives to a GitHub release"
 	@echo "  publish_maven     - Verify, sign locally, and upload dist/maven to Maven Central"
 	@echo "  publish_maven_release - Download verified Maven bundles from GitHub Release TAG and publish locally"
 	@echo ""

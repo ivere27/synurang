@@ -250,12 +250,6 @@ def _literal_rules() -> tuple[VersionRule, ...]:
         ),
         VersionRule(
             "makefile",
-            re.compile(rf"(CODEGEN_VERSION=){ver_pat}"),
-            lambda v: {v},
-            lambda m, v: f"{m.group(1)}{v}",
-        ),
-        VersionRule(
-            "makefile",
             re.compile(rf"(AAR_VERSION=){aar_help_ver_pat}"),
             lambda v: {v},
             lambda m, v: f"{m.group(1)}{v}{m.group('snapshot') or ''}",
@@ -276,12 +270,6 @@ def _literal_rules() -> tuple[VersionRule, ...]:
         VersionRule(
             "docker/build_desktop_jar.sh",
             re.compile(rf'(?m)^(VERSION="\$\{{VERSION:-){ver_pat}(\}}")$'),
-            lambda v: {v},
-            lambda m, v: f"{m.group(1)}{v}{m.group(3)}",
-        ),
-        VersionRule(
-            "docker/build_codegen_release.sh",
-            re.compile(rf"(for example: CODEGEN_VERSION=){ver_pat}( \$0)"),
             lambda v: {v},
             lambda m, v: f"{m.group(1)}{v}{m.group(3)}",
         ),

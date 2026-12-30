@@ -220,25 +220,26 @@ class ReleaseToolTests(unittest.TestCase):
                 release.check_versions(root)
             setup_cfg.write_text(orig_cfg, encoding="utf-8")
 
-            # SNAPSHOT followed by punctuation or on unanchored CODEGEN_VERSION= must fail check_versions
+            # SNAPSHOT followed by punctuation on an unanchored version literal must fail check_versions
             # and be cleanly replaced (without leaving a -SNAPSHOT tail) by set_versions
-            makefile_path = root / "makefile"
-            orig_makefile = makefile_path.read_text(encoding="utf-8")
-            makefile_path.write_text(
-                orig_makefile.replace("CODEGEN_VERSION=0.9.0-rc.1", "CODEGEN_VERSION=0.9.0-SNAPSHOT"),
+            gradle_snippet = root / "README.md"
+            orig_readme = gradle_snippet.read_text(encoding="utf-8")
+            self.assertIn("0.9.0-rc.1'", orig_readme)
+            gradle_snippet.write_text(
+                orig_readme.replace(
+                    "implementation 'io.github.ivere27:synurang-desktop:0.9.0-rc.1'",
+                    "implementation 'io.github.ivere27:synurang-desktop:0.9.0-SNAPSHOT'",
+                ),
                 encoding="utf-8",
             )
             with self.assertRaises(release.ReleaseError):
                 release.check_versions(root)
             release.set_versions("0.9.0-rc.1", root=root)
-            self.assertNotIn("CODEGEN_VERSION=0.9.0-rc.1-SNAPSHOT", makefile_path.read_text(encoding="utf-8"))
-            self.assertIn("CODEGEN_VERSION=0.9.0-rc.1)", makefile_path.read_text(encoding="utf-8"))
+            self.assertNotIn("synurang-desktop:0.9.0-rc.1-SNAPSHOT", gradle_snippet.read_text(encoding="utf-8"))
+            self.assertIn("synurang-desktop:0.9.0-rc.1'", gradle_snippet.read_text(encoding="utf-8"))
 
             # Corrupting 1 of the 4 Gradle dependency lines in README.md so it no longer matches the pattern
             # must be caught by expected_count=4
-            gradle_snippet = root / "README.md"
-            orig_readme = gradle_snippet.read_text(encoding="utf-8")
-            self.assertIn("0.9.0-rc.1'", orig_readme)
             gradle_snippet.write_text(
                 orig_readme.replace(
                     "implementation 'io.github.ivere27:synurang-desktop:0.9.0-rc.1'",
@@ -278,6 +279,7 @@ class ReleaseToolTests(unittest.TestCase):
             )
             readme.write_text(readme_corrupt, encoding="utf-8")
             pubspec_before = (root / "pubspec.yaml").read_text(encoding="utf-8")
+            makefile_path = root / "makefile"
             makefile_before = makefile_path.read_text(encoding="utf-8")
             with self.assertRaises(release.ReleaseError):
                 release.set_versions("0.9.1", root=root)

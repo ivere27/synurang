@@ -1161,6 +1161,45 @@ jobs:
             git status --short >&2
             exit 1
           fi
+          # subosito/flutter-action does not mint a pub.dev OIDC token (unlike dart-lang/setup-dart).
+          # Request a short-lived GitHub OIDC token scoped to https://pub.dev and register it via
+          # PUB_TOKEN without installing a second Dart SDK that could shadow Flutter's pinned SDK.
+          if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+            echo "Missing GitHub Actions OIDC env vars (check 'permissions: id-token: write')." >&2
+            exit 1
+          fi
+          token_file="$(mktemp)"
+          trap 'rm -f "${token_file}"; unset PUB_TOKEN' EXIT
+          chmod 600 "${token_file}"
+          python - "${token_file}" <<'PY'
+          import json, os, sys, urllib.parse, urllib.request
+
+          url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+          req_token = os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]
+          parts = urllib.parse.urlsplit(url)
+          query = [
+              (k, v)
+              for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+              if k != "audience"
+          ]
+          query.append(("audience", "https://pub.dev"))
+          token_url = urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
+
+          req = urllib.request.Request(token_url, headers={"Authorization": f"bearer {req_token}"})
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              data = json.load(resp)
+          token = data.get("value")
+          if not isinstance(token, str) or not token:
+              print("GitHub OIDC token response missing 'value'", file=sys.stderr)
+              sys.exit(1)
+          print(f"::add-mask::{token}", flush=True)
+          with open(sys.argv[1], "w", encoding="utf-8") as fh:
+              fh.write(token)
+          PY
+          PUB_TOKEN="$(cat "${token_file}")"
+          rm -f "${token_file}"
+          export PUB_TOKEN
+          dart pub token add https://pub.dev --env-var=PUB_TOKEN
           flutter pub publish --force
 
   finalize-release:
