@@ -435,28 +435,13 @@ To prepare a new version consistently across all tracked files, run:
 ```bash
 python3 scripts/release.py set-version X.Y.Z
 python3 scripts/release.py check-versions
-```
-
-For reproducible local generator builds inside `Dockerfile.codegen`,
-`CODEGEN_VERSION` is required and may include a leading `v`:
-
-```bash
-# Optional: build only the release image
-make docker_codegen_image
-
-# Build Linux musl + Windows GNU bundles into dist/codegen/
-make docker_codegen CODEGEN_VERSION=X.Y.Z
 
 # Tag and push to trigger the full CI release pipeline
 git tag -a vX.Y.Z -m vX.Y.Z
 git push origin vX.Y.Z
-
-# Optional: one-shot local generator release via gh CLI
-make publish_github_codegen CODEGEN_VERSION=X.Y.Z
-# `make publish_github ...` is an alias for the same generator release flow.
 ```
 
-GitHub Actions builds all five native `protoc-gen-synurang-ffi-<version>-<target>.(tar.gz|zip)` archives (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, `x86_64-apple-darwin`), while `Dockerfile.codegen` supports local Linux musl and `x86_64-pc-windows-gnu` cross-builds (`CODEGEN_TARGETS`, `CODEGEN_DOCKER_IMAGE`, `CODEGEN_DIST_DIR`, `CODEGEN_GITHUB_REPO`). Local publishing requires an authenticated `gh` command, refuses dirty or mismatched tagged source, and refuses to replace an existing release.
+GitHub Actions builds all five native `protoc-gen-synurang-ffi-<version>-<target>.(tar.gz|zip)` archives (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, `x86_64-apple-darwin`).
 
 ### Step 1: Define API
 

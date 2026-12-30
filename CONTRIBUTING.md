@@ -138,23 +138,6 @@ git tag -a vX.Y.Z -m vX.Y.Z
 git push origin vX.Y.Z
 ```
 
-For local generator cross-compilation in `Dockerfile.codegen`:
-
-```bash
-# Build Linux x86-64/AArch64 musl and Windows x86-64 GNU bundles plus SHA256SUMS
-make docker_codegen CODEGEN_VERSION=X.Y.Z
-
-# Build and publish a tag locally (requires an authenticated GitHub CLI)
-make publish_github_codegen CODEGEN_VERSION=X.Y.Z
-```
-
-Local artifacts are written to `dist/codegen`. Use `CODEGEN_TARGETS` to select a
-whitespace-separated subset, `CODEGEN_DOCKER_IMAGE` to change the build image,
-`CODEGEN_DIST_DIR` to change the output directory, and `CODEGEN_GITHUB_REPO`
-to publish to a fork. Local publishing verifies that the local and remote tag both
-point at the clean checkout and will not mutate an existing release.
-`make publish_github` is an alias for the generator publishing target.
-
 ## Styleguides
 
 ### Go Styleguide
